@@ -31,6 +31,9 @@ migrate_working_dir/
 # Packaged APKs copied out of the build directory
 /dist/
 
+# PC capture output
+/pc/data/
+
 # Symbolication related
 app.*.symbols
 

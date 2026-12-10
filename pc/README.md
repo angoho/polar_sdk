@@ -1,0 +1,186 @@
+# PC 版 Polar Verity Sense 原始 PPG 錄製（M1：單次錄製）
+
+用電腦直接透過 BLE 向 Verity Sense 要求 **176 Hz / 4 通道 / 22-bit** 的 PPG 串流，
+寫成跟 Android / iOS App **完全相同格式**的 CSV。
+
+Polar 官方 SDK 只有 Android / iOS，但 Verity Sense 的原始資料走公開的
+**Polar Measurement Data（PMD）** BLE 協定；本工具用 `bleak` 直接實作這套協定，
+不需要官方 SDK、不需要配對、不需要 Mac。
+
+---
+
+## 1. 安裝（Windows 11）
+
+```powershell
+# 需要 Python 3.10+（winget 或 python.org 都可以）
+winget install -e --id Python.Python.3.12 --source winget
+
+# 重新開一個 PowerShell 後：
+python -m pip install -r pc\requirements.txt
+```
+
+> 若 Windows 的藍牙是關的，程式會嘗試自動打開；失敗時到
+> **設定 → 藍牙與裝置 → 藍牙** 手動開。
+
+### Windows 需要先配對
+
+Polar 的 PMD / SDK mode GATT 特性要求 **bonded link**；Windows 的「新增裝置」
+精靈通常不會列出這類 BLE 感測器，所以第一次使用請用：
+
+```powershell
+python pc\pair_windows.py --address 24:AC:AC:25:BE:EF
+```
+
+（把 address 換成你自己的；可用 `python pc\capture.py --list` 查。）
+
+成功會印 `Pairing result: PAIRED`。若卡在 `OPERATION_ALREADY_IN_PROGRESS`，
+系統管理員 PowerShell 執行：
+
+```powershell
+Restart-Service DeviceAssociationService -Force
+Restart-Service bthserv -Force
+```
+
+仍不行就重開機再配對一次。
+
+> **感測器的 BLE 位址會變**（名稱也跟著變，例如 `Polar Sense 25BEEF3C` →
+> `25BF1F36`）。重開機或進入配對模式後若掃到新的名字/地址，直接對新的地址
+> 配對即可；舊的配對不影響新地址。
+
+### Windows GATT 的一個坑
+
+配對之後，bleak 的 WinRT backend 會把 GATT session 弄壞（所有讀寫回
+`0x80000013 該物件已關閉`），這是 Windows 11 + bleak 的相容問題。
+本工具因此在 Windows 上**不走 bleak 的 GATT**，改用 `pc/winrt_gatt.py`
+直接以配對裝置的 `DeviceInformation` id 連線（`from_id_async`），實測正常。
+macOS / Linux 仍走 bleak。
+
+### 實測結果（Verity Sense, 2026-12-10）
+
+```
+Rows (samples)  : 12,240
+Channels        : ppg0, ppg1, ppg2, ambient
+Device-clock rate : 175.230 Hz
+Sample interval   : median 5.682 ms  (expected 5.682 ms)  max 6.397 ms
+Gaps > 2.5x median: 0
+Duplicates / out-of-order: 0 / 0
+Result: device rate 175.230 Hz (172.5..179.5 Hz expected) -> PASS
+```
+
+> 175.23 Hz 而非 176.00：Polar 的 AFE 時脈本來就有漂移，手機版也是同樣
+> 數量級；median interval 正好 5.682 ms（= 176 Hz），資料本身是好的。
+
+macOS / Linux 也支援（分別走 CoreBluetooth / BlueZ），指令一樣。
+
+---
+
+## 2. 感測器準備
+
+1. 長按 Verity Sense 開機，LED 亮起（或在 Polar Flow 內開著）
+2. **關掉手機 App / Polar Flow**，避免裝置被手機連走
+3. 放在電腦 **1 公尺內**、無遮蔽
+4. 資料要好看請戴在手腕或貼著皮膚（有皮膚接觸才有心跳波形）
+
+---
+
+## 3. 使用
+
+```powershell
+# 掃描（列出有名字的藍牙裝置，並自動認 PMD service）
+python pc\capture.py --list
+
+# 錄 60 秒（預設 176 Hz，輸出到 pc\data\）
+python pc\capture.py --duration 60
+
+# 指定裝置 + 錄 10 分鐘
+python pc\capture.py --device "Verity" --duration 600
+
+# 不停錄，直到 Ctrl+C
+python pc\capture.py --duration 0
+```
+
+參數：
+
+| 參數 | 預設 | 說明 |
+| --- | --- | --- |
+| `--device` | 自動 | 名稱或 MAC 的 substring |
+| `--rate` | 176 | 取樣率；176 只在 SDK mode 提供 |
+| `--duration` | 60 | 秒；`0` = 直到 Ctrl+C |
+| `--out` | `pc/data` | 輸出資料夾 |
+| `--scan-timeout` | 8 | 掃描秒數 |
+| `--resolution` / `--channels` | 22 / 4 | 一般不用改 |
+
+執行時每秒會印：
+
+```
+   12.0s  rows=  2,112  packets=     33  device rate=176.03 Hz
+```
+
+**`device rate` 就是真正取樣率**，應落在 176 ± 2。
+
+程式流程：
+
+1. 掃描 → 連線 → 讀韌體
+2. 對 PMD control point 下 `START SDK`（等同官方 SDK 開 SDK mode，LED 閃 R/G/B）
+3. 讀 PPG 可用設定，確認 176 Hz 存在
+4. `START PPG`（176 Hz / 22 bit / 4 ch）→ 解碼 notify 訊框 → 寫 CSV
+5. 時間到 → `STOP PPG` → 中斷連線 → 寫完 meta.json
+
+---
+
+## 4. 輸出
+
+```
+pc\data\
+  PPG_20261210_120000_Polar_Verity_Sense_176Hz.csv
+  PPG_20261210_120000_Polar_Verity_Sense_176Hz.meta.json
+```
+
+CSV 欄位與手機版一致：
+
+```csv
+seq,device_time_utc,phone_time_utc,ppg0,ppg1,ppg2,ambient,status
+1,2026-12-10T04:00:00.000000Z,2026-12-10T04:00:00.021000Z,-517445,-484490,-476780,-646945,
+```
+
+* `device_time_utc`：感測器時鐘；PMD 訊框只有一個時間戳（屬於最後一個樣本），
+  工具會把同訊框的樣本平均攤在一個取樣間隔內。
+* `phone_time_utc`：PC 收到 BLE notify 的時間；同一包的所有樣本共用。
+* `status`：PMD 壓縮 PPG 訊框沒有 per-sample status，故留空（手機版在這類訊框也是空的）。
+
+驗證：
+
+```powershell
+python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
+```
+
+要看到 `Device-clock rate ≈ 176 Hz` 與 `Result: PASS`。
+
+---
+
+## 5. 疑難排解
+
+| 現象 | 原因 / 處理 |
+| --- | --- |
+| `Bluetooth radio is not powered on` | 到 Windows 設定開藍牙，或確認未開飛航模式 |
+| 掃描不到 Polar | 感測器沒電 / 沒開機 / 已被手機連走；靠近電腦再掃 |
+| 列出很多 unnamed 裝置 | 正常，周圍 BLE 攻擊/ beacon；工具會用 PMD service UUID 認 Polar |
+| `176 Hz is not available` | 韌體太舊（需 ≥ 1.1.5，建議 ≥ 2.1.0）或 SDK mode 沒開成功；用 Polar Flow 更新後重試 |
+| 有連線但 `rows=0` | 感測器沒戴 / 沒皮膚接觸；或 PMD 訊框格式不同，把 log 回報 |
+| 實測 Hz 明顯低於 176 | 藍牙干擾（Wi-Fi 2.4G）；關 Wi-Fi 或靠近電腦；查 analyzer 的 `Gaps` |
+| 配對後 GATT 全部讀不到（`0x80000013` / 操作被取消） | Windows 的 GATT session 卡住；重開機，再執行 `pair_windows.py --unpair-first` |
+| 錄到一半斷掉 | 筆電睡眠；`powercfg /change standby-timeout-ac 0` 並插電 |
+
+---
+
+## 6. 目前範圍
+
+✅ M1：單次錄製 / SDK mode / 176 Hz / CSV + meta（本版）
+
+尚未實作（之後再說）：
+
+* ⬜ 20 分收 / 20 分休的 PC 排程（PC 沒有 24 h 背景限制）
+* ⬜ GUI 與即時波形
+* ⬜ 打包成 `.exe`
+
+限制：PC 是固定位置，感測器必須維持在幾公尺內；外出或睡在別的房間請用手機版。

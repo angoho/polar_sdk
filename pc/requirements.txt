@@ -1,0 +1,5 @@
+# Windows/macOS/Linux BLE stack (WinRT on Windows, CoreBluetooth on macOS, BlueZ on Linux)
+bleak>=0.22
+
+# Optional: only needed to plot the signal while capturing.
+# matplotlib>=3.8
