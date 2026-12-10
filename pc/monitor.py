@@ -43,9 +43,11 @@ from bleak import BleakScanner
 try:  # `python pc/monitor.py` and `python -m pc.monitor` both work.
     from .capture import CHANNEL_MAP, DEFAULT_OUT, CsvSink, is_polar, make_client
     from .pmd import PmdClient
+    from .signal_quality import estimate_heart_rate
 except ImportError:  # pragma: no cover
     from capture import CHANNEL_MAP, DEFAULT_OUT, CsvSink, is_polar, make_client
     from pmd import PmdClient
+    from signal_quality import estimate_heart_rate
 
 SCAN_SECONDS = 10.0
 RATES = (176, 135, 55, 44, 28)
@@ -345,7 +347,27 @@ class MonitorWindow(QMainWindow):
                 pen=pg.mkPen(CHANNEL_COLORS[index], width=1), name=name
             )
             self.curves.append(curve)
-        layout.addWidget(self.plot, 1)
+        layout.addWidget(self.plot, 3)
+
+        self.hr_label = QLabel("心跳：-- bpm · 品質：--")
+        hr_font = self.hr_label.font()
+        hr_font.setPointSize(16)
+        hr_font.setBold(True)
+        self.hr_label.setFont(hr_font)
+        layout.addWidget(self.hr_label)
+
+        self.quality_plot = pg.PlotWidget()
+        self.quality_plot.setLabel("bottom", "秒（相對第一個樣本）")
+        self.quality_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.quality_plot.setLabel("left", "ppg0 band-pass 0.7–3.5 Hz")
+        self.filtered_curve = self.quality_plot.plot(
+            pen=pg.mkPen("#444444", width=1)
+        )
+        self.peak_scatter = pg.ScatterPlotItem(
+            size=9, brush=pg.mkBrush("#d62728"), symbol="o"
+        )
+        self.quality_plot.addItem(self.peak_scatter)
+        layout.addWidget(self.quality_plot, 1)
 
         self.info_label = QLabel("等待連線…")
         self.info_label.setStyleSheet("color:#555;")
@@ -366,6 +388,7 @@ class MonitorWindow(QMainWindow):
         self._timer.setInterval(50)
         self._timer.timeout.connect(self._tick)
         self._timer.start()
+        self._tick_count = 0
 
     def _choose_out(self) -> None:
         global DEFAULT_OUT  # noqa: F824
@@ -407,6 +430,7 @@ class MonitorWindow(QMainWindow):
         self.stop_button.setEnabled(False)
 
     def _tick(self) -> None:
+        self._tick_count += 1
         data = self.engine.drain()
         if data:
             for stamp, sample in data:
@@ -431,6 +455,25 @@ class MonitorWindow(QMainWindow):
                 f"Polar 176 Hz · rows={state['rows']:,} · "
                 f"{state['rate']:.2f} Hz · packets={state['packets']:,}{suffix}"
             )
+        if self._tick_count % 20 == 0:
+            self._update_hr()
+
+    def _update_hr(self) -> None:
+        window = self.window_spin.value()
+        count = int(window * 200) + 400
+        times = np.asarray(self.t_data[-count:])
+        values = np.asarray(self.ch_data[0][-count:])
+        if len(times) < 200:
+            return
+        bpm, peaks, filtered, quality = estimate_heart_rate(times, values)
+        self.filtered_curve.setData(times, filtered)
+        if len(peaks):
+            values_at_peaks = np.interp(peaks, times, filtered)
+            self.peak_scatter.setData(peaks, values_at_peaks)
+        else:
+            self.peak_scatter.setData([], [])
+        shown = "--" if bpm is None else f"{bpm:.0f}"
+        self.hr_label.setText(f"心跳：{shown} bpm · 品質：{quality}")
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
         self.engine.stop_stream()
