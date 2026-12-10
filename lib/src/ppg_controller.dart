@@ -1,0 +1,906 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:polar/polar.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import 'models.dart';
+import 'recorder.dart';
+
+enum LinkState { idle, scanning, connecting, connected }
+
+/// Owns the BLE connection, the PPG stream and the CSV recorder.
+class PpgController extends ChangeNotifier {
+  PpgController() {
+    _subs.add(polar.deviceDisconnected.listen(_onDeviceDisconnected));
+    _subs.add(
+      polar.disInformation.listen((event) {
+        if (event.identifier == _identifier) {
+          _firmware = event.info;
+          _notify();
+        }
+      }),
+    );
+    _subs.add(
+      polar.batteryLevel.listen((event) {
+        if (event.identifier == _identifier) {
+          _batteryLevel = event.level;
+          _notify();
+        }
+      }),
+    );
+    _subs.add(
+      polar.deviceConnected.listen((event) {
+        if (event.deviceId == _identifier) {
+          _log('已連線到 ${event.deviceId}');
+        }
+      }),
+    );
+  }
+
+  /// The rate this app is built around. Verity Sense supports it only in SDK
+  /// mode and only for online streaming.
+  static const int preferredRate = 176;
+
+  final Polar polar = Polar();
+
+  final List<StreamSubscription<Object?>> _subs = [];
+  StreamSubscription<PolarDeviceInfo>? _scanSub;
+  StreamSubscription<PolarPpgData>? _ppgSub;
+  StreamSubscription<PolarPpgData>? _keepAliveSub;
+  Timer? _scanTimer;
+  Timer? _tickTimer;
+
+  final List<PolarDeviceInfo> _devices = [];
+  final List<String> _logs = [];
+  final List<int> _signal = [];
+
+  LinkState _link = LinkState.idle;
+  PolarDeviceInfo? _device;
+  String? _firmware;
+  int? _batteryLevel;
+  String? _error;
+  String? _settingsHint;
+  bool _manualDisconnect = false;
+
+  bool _sdkModeEnabled = false;
+  String? _sdkModeHint;
+  Set<int> _availableRates = <int>{};
+  int? _selectedRate;
+  int _channels = 4;
+  PolarSensorSetting? _availableSetting;
+  String? _ppgType;
+
+  CsvRecorder? _recorder;
+  bool _recording = false;
+  bool _scheduleRunning = false;
+  bool _sessionKeepAwake = false;
+  int _keepAliveHz = 0;
+  int _keepAliveSamples = 0;
+  DateTime? _lastKeepAliveSample;
+  int _sampleCount = 0;
+  DateTime? _recordingStartedAt;
+  DateTime? _firstSampleTime;
+  DateTime? _lastSampleTime;
+  RecordingSummary? _lastSummary;
+  int _filesEpoch = 0;
+  bool _disposed = false;
+
+  // ---------------------------------------------------------------- getters
+
+  LinkState get link => _link;
+  List<PolarDeviceInfo> get devices => List.unmodifiable(_devices);
+  List<String> get logs => List.unmodifiable(_logs);
+  PolarDeviceInfo? get device => _device;
+  String? get identifier => _device?.deviceId;
+  String? get _identifier => _device?.deviceId;
+  String? get firmware => _firmware;
+  int? get batteryLevel => _batteryLevel;
+  String? get error => _error;
+  String? get settingsHint => _settingsHint;
+
+  /// Non-null when the connected firmware is older than 2.1.0, where 176 Hz is
+  /// advertised but the device actually streams 55 Hz.
+  String? get firmwareWarning {
+    final version = _firmware;
+    if (version == null) {
+      return null;
+    }
+    final match = RegExp(r'(\d+)\.(\d+)').firstMatch(version);
+    if (match == null) {
+      return null;
+    }
+    final major = int.parse(match.group(1)!);
+    final minor = int.parse(match.group(2)!);
+    if (major > 2 || (major == 2 && minor >= 1)) {
+      return null;
+    }
+    return '韌體 $version 較舊：SDK mode 自 1.1.5 起可用，'
+        '但官方建議更新到 2.1.0 以上（修正非 SDK mode 下取樣率回報錯誤）。'
+        '若讀不到 176 Hz，請先用 Polar Flow 更新韌體。';
+  }
+
+  bool get scanning => _link == LinkState.scanning;
+  bool get connecting => _link == LinkState.connecting;
+  bool get connected => _link == LinkState.connected;
+  bool get sdkModeEnabled => _sdkModeEnabled;
+  String? get sdkModeHint => _sdkModeHint;
+
+  Set<int> get availableRates => Set.unmodifiable(_availableRates);
+  int? get selectedRate => _selectedRate;
+  int get channels => _channels;
+  String? get ppgType => _ppgType;
+
+  bool get recording => _recording;
+  bool get scheduleRunning => _scheduleRunning;
+
+  set scheduleRunning(bool value) {
+    if (_scheduleRunning == value) {
+      return;
+    }
+    _scheduleRunning = value;
+    _notify();
+  }
+
+  /// iOS-only rest-phase heartbeat: a low-rate PPG stream that is consumed but
+  /// never written to disk. It keeps CoreBluetooth busy so the app is not
+  /// suspended between 176 Hz segments.
+  bool get keepAlive => _keepAliveSub != null;
+  int get keepAliveHz => keepAlive ? _keepAliveHz : 0;
+  int get keepAliveSamples => _keepAliveSamples;
+  Duration? get keepAliveAge {
+    final last = _lastKeepAliveSample;
+    return last == null ? null : DateTime.now().difference(last);
+  }
+
+  int get sampleCount => _sampleCount;
+  RecordingSummary? get lastSummary => _lastSummary;
+  int get filesEpoch => _filesEpoch;
+  List<int> get signal => List.unmodifiable(_signal);
+  String? get currentFileName => _recorder?.fileName;
+
+  Duration get elapsed {
+    final started = _recordingStartedAt;
+    if (started == null) {
+      return Duration.zero;
+    }
+    return DateTime.now().difference(started);
+  }
+
+  /// Sampling rate measured from the sensor timestamps of the current session.
+  double? get measuredRateHz {
+    final first = _firstSampleTime;
+    final last = _lastSampleTime;
+    if (first == null || last == null || _sampleCount < 2) {
+      return null;
+    }
+    final micros = last.difference(first).inMicroseconds;
+    if (micros <= 0) {
+      return null;
+    }
+    return (_sampleCount - 1) * 1e6 / micros;
+  }
+
+  bool get canRecord =>
+      _link == LinkState.connected &&
+      _selectedRate != null &&
+      !_recording &&
+      !_scheduleRunning;
+
+  // ------------------------------------------------------------------- scan
+
+  Future<void> startScan() async {
+    if (_link == LinkState.scanning) {
+      return;
+    }
+    _error = null;
+    _devices.clear();
+    _link = LinkState.scanning;
+    _notify();
+
+    try {
+      await polar.requestPermissions();
+    } on Object catch (error) {
+      _error = '權限請求失敗：${describeError(error)}';
+      _link = LinkState.idle;
+      _notify();
+      return;
+    }
+
+    _scanSub = polar.searchForDevice().listen(
+      (device) {
+        final index = _devices.indexWhere((d) => d.deviceId == device.deviceId);
+        if (index < 0) {
+          _devices.add(device);
+        } else {
+          _devices[index] = device;
+        }
+        _notify();
+      },
+      onError: (Object error) {
+        _error = '掃描失敗：${describeError(error)}';
+        _log(_error!);
+        unawaited(stopScan());
+      },
+    );
+
+    _scanTimer = Timer(const Duration(seconds: 20), () {
+      _log('掃描結束');
+      unawaited(stopScan());
+    });
+  }
+
+  Future<void> stopScan() async {
+    _scanTimer?.cancel();
+    _scanTimer = null;
+    final subscription = _scanSub;
+    _scanSub = null;
+    if (subscription != null) {
+      try {
+        await subscription.cancel();
+      } on Object {
+        // Ignore.
+      }
+    }
+    if (_link == LinkState.scanning) {
+      _link = LinkState.idle;
+    }
+    _notify();
+  }
+
+  // -------------------------------------------------------------- connection
+
+  Future<void> connect(PolarDeviceInfo device) async {
+    if (_link == LinkState.connecting) {
+      return;
+    }
+    await stopScan();
+
+    _error = null;
+    _lastSummary = null;
+    _manualDisconnect = false;
+    _device = device;
+    _firmware = null;
+    _batteryLevel = null;
+    _sdkModeEnabled = false;
+    _sdkModeHint = null;
+    _availableRates = <int>{};
+    _selectedRate = null;
+    _settingsHint = null;
+    _link = LinkState.connecting;
+    _notify();
+
+    final id = device.deviceId;
+    var connectionRequested = false;
+    try {
+      await polar.requestPermissions();
+      // Subscribe before connecting so the readiness event cannot be missed.
+      final readiness = polar.sdkFeaturesReadiness
+          .firstWhere((event) => event.identifier == id)
+          .timeout(const Duration(seconds: 45));
+      await polar.connectToDevice(id);
+      connectionRequested = true;
+
+      final ready = await readiness;
+      _log('裝置就緒，可用功能 ${ready.ready.length} 項');
+      if (!ready.ready.contains(PolarSdkFeature.onlineStreaming)) {
+        throw StateError('此裝置不支援 Polar online streaming（PPG）');
+      }
+
+      await _ensureSdkMode(id);
+      await _loadPpgSettings(id);
+
+      _link = LinkState.connected;
+      _log('連線完成：${device.name.isEmpty ? id : device.name}');
+    } on Object catch (error) {
+      _error = '連線失敗：${describeError(error)}';
+      _log(_error!);
+      _link = LinkState.idle;
+      if (connectionRequested) {
+        await _safeDisconnect(id);
+      }
+    } finally {
+      _notify();
+    }
+  }
+
+  Future<void> reconnect() async {
+    final device = _device;
+    if (device == null) {
+      return;
+    }
+    await connect(device);
+  }
+
+  /// Used by the scheduler before each segment: reconnects with a few retries
+  /// if the sensor dropped while the schedule was between segments.
+  Future<bool> ensureConnected() async {
+    if (connected) {
+      return true;
+    }
+    final device = _device;
+    if (device == null) {
+      return false;
+    }
+    for (var attempt = 0; attempt < 3; attempt++) {
+      await connect(device);
+      if (connected) {
+        return true;
+      }
+      await Future<void>.delayed(const Duration(seconds: 2));
+    }
+    return false;
+  }
+
+  Future<void> disconnect() async {
+    await stopRecording();
+    await stopKeepAlive();
+    final id = _identifier;
+    _manualDisconnect = true;
+    _link = LinkState.idle;
+    _sdkModeEnabled = false;
+    _availableRates = <int>{};
+    _selectedRate = null;
+    _device = null;
+    _ppgType = null;
+    _signal.clear();
+    _notify();
+    if (id != null) {
+      await _safeDisconnect(id);
+    }
+  }
+
+  Future<void> _safeDisconnect(String id) async {
+    try {
+      await polar.disconnectFromDevice(id);
+    } on Object {
+      // Ignore: the link may already be gone.
+    }
+  }
+
+  // ------------------------------------------------------------- SDK mode
+
+  Future<void> _ensureSdkMode(String id) async {
+    var enabled = false;
+    try {
+      enabled = await polar.isSdkModeEnabled(id);
+    } on Object catch (error) {
+      _log('讀取 SDK mode 狀態失敗：${describeError(error)}');
+    }
+
+    _sdkModeEnabled = enabled;
+    if (enabled) {
+      _log('SDK mode 已啟用');
+      return;
+    }
+
+    try {
+      await polar.enableSdkMode(id);
+      _sdkModeEnabled = true;
+      _sdkModeHint = null;
+      _log('已啟用 SDK mode（176 Hz 必要）');
+      // Give the device a moment to apply the new sensor configuration.
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+    } on Object catch (error) {
+      _sdkModeEnabled = false;
+      _sdkModeHint =
+          '無法啟用 SDK mode（Verity Sense 需韌體 ≥ 2.1.0）：'
+          '${describeError(error)}';
+      _log(_sdkModeHint!);
+    }
+  }
+
+  /// Lets the user retry enabling SDK mode from the UI.
+  Future<void> enableSdkMode() async {
+    final id = _identifier;
+    if (id == null) {
+      return;
+    }
+    _error = null;
+    await _ensureSdkMode(id);
+    await _loadPpgSettings(id);
+    _notify();
+  }
+
+  // ------------------------------------------------------------- settings
+
+  Future<void> _loadPpgSettings(String id) async {
+    _availableSetting = null;
+    _availableRates = <int>{};
+    _selectedRate = null;
+    _settingsHint = null;
+
+    Object? lastError;
+    for (var attempt = 0; attempt < 6; attempt++) {
+      try {
+        final setting = await polar.requestStreamSettings(
+          id,
+          PolarDataType.ppg,
+        );
+        _availableSetting = setting;
+        final rates =
+            (setting.settings[PolarSettingType.sampleRate] ?? const <int>[])
+                .toSet();
+        if (rates.isNotEmpty) {
+          _availableRates = rates;
+          if (rates.contains(preferredRate)) {
+            lastError = null;
+            break;
+          }
+        }
+      } on Object catch (error) {
+        lastError = error;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+      _notify();
+    }
+
+    final rates = _availableRates.toList()..sort();
+
+    final channelSetting =
+        _availableSetting?.settings[PolarSettingType.channels];
+    if (channelSetting != null && channelSetting.isNotEmpty) {
+      _channels = channelSetting.first;
+    }
+
+    if (rates.isEmpty) {
+      _settingsHint =
+          '讀不到 PPG 串流設定${lastError == null ? '' : '：${describeError(lastError)}'}';
+      return;
+    }
+
+    if (rates.contains(preferredRate)) {
+      _selectedRate = preferredRate;
+      _settingsHint = null;
+      _log('PPG 取樣率可用：${rates.join(', ')} Hz（已選 176 Hz）');
+    } else {
+      _selectedRate = rates.last;
+      _settingsHint =
+          '裝置目前只提供 ${rates.join(', ')} Hz，沒有 176 Hz。\n'
+          '請確認：(1) Verity Sense 韌體 ≥ 2.1.0、(2) SDK mode 已啟用、'
+          '(3) 先停止其他 App（Polar Flow）的連線，然後重新連線。';
+      _log(_settingsHint!);
+    }
+  }
+
+  /// Re-reads the available PPG settings (for example after a firmware update).
+  Future<void> refreshSettings() async {
+    final id = _identifier;
+    if (id == null) {
+      return;
+    }
+    await _loadPpgSettings(id);
+    _notify();
+  }
+
+  /// Picks one of the rates reported by the device.
+  void selectRate(int rate) {
+    if (_recording || !_availableRates.contains(rate)) {
+      return;
+    }
+    _selectedRate = rate;
+    _notify();
+  }
+
+  PolarSensorSetting _buildSensorSetting(int rate) {
+    final selection = <PolarSettingType, int>{};
+    final available = _availableSetting?.settings;
+    if (available != null) {
+      for (final entry in available.entries) {
+        if (entry.key == PolarSettingType.unknown ||
+            entry.key == PolarSettingType.rangeMilliunit ||
+            entry.value.isEmpty) {
+          continue;
+        }
+        selection[entry.key] = entry.value.first;
+      }
+    }
+    selection[PolarSettingType.sampleRate] = rate;
+    selection.putIfAbsent(PolarSettingType.resolution, () => 22);
+    return PolarSensorSetting(selection);
+  }
+
+  // -------------------------------------------------- rest heartbeat / wake
+
+  /// Starts a low-rate PPG stream that is thrown away. iOS suspends apps that
+  /// have no BLE traffic, so the rest phase would otherwise stop the schedule's
+  /// timers. Tries [hz] first, then 55 Hz as a fallback.
+  Future<bool> startKeepAlive({int hz = 28}) async {
+    final id = _identifier;
+    if (id == null || !connected || _recording) {
+      return false;
+    }
+    await stopKeepAlive();
+
+    for (final rate in <int>[hz, if (hz != 55) 55]) {
+      try {
+        _keepAliveSamples = 0;
+        _lastKeepAliveSample = null;
+        _keepAliveSub = polar
+            .startPpgStreaming(id, settings: _buildSensorSetting(rate))
+            .listen(
+              (data) {
+                if (data.samples.isEmpty) {
+                  return;
+                }
+                _keepAliveSamples += data.samples.length;
+                _lastKeepAliveSample = DateTime.now();
+              },
+              onError: (Object error, StackTrace stackTrace) {
+                _log('休息心跳中斷：${describeError(error)}');
+                unawaited(stopKeepAlive());
+              },
+              cancelOnError: true,
+            );
+        _keepAliveHz = rate;
+        _log('休息心跳開始：$rate Hz（不寫檔）');
+        _notify();
+        return true;
+      } on Object catch (error) {
+        _log('休息心跳 $rate Hz 無法開始：${describeError(error)}');
+        await stopKeepAlive();
+      }
+    }
+    _notify();
+    return false;
+  }
+
+  Future<void> stopKeepAlive() async {
+    final subscription = _keepAliveSub;
+    _keepAliveSub = null;
+    if (subscription == null) {
+      return;
+    }
+    try {
+      await subscription.cancel();
+    } on Object {
+      // Ignore: the stream may already be gone.
+    }
+    _log('休息心跳結束（$_keepAliveSamples samples）');
+    _notify();
+  }
+
+  /// Held for the whole schedule so the screen cannot auto-lock on iOS. The
+  /// manual-record wakelock must not clear it between segments.
+  Future<void> setSessionKeepAwake(bool enabled) async {
+    if (_sessionKeepAwake == enabled) {
+      return;
+    }
+    _sessionKeepAwake = enabled;
+    if (enabled) {
+      try {
+        await WakelockPlus.enable();
+      } on Object {
+        // Not fatal; the 28 Hz heartbeat still keeps the app alive on iOS.
+      }
+    } else {
+      await _disableWakelock();
+    }
+  }
+
+  Future<void> _disableWakelock() async {
+    if (_sessionKeepAwake) {
+      return;
+    }
+    try {
+      await WakelockPlus.disable();
+    } on Object {
+      // Ignore.
+    }
+  }
+
+  // ------------------------------------------------------------- recording
+
+  Future<void> startRecording() async {
+    final rate = _selectedRate ?? preferredRate;
+    await startRecordingAt(rate: rate);
+  }
+
+  /// Starts one recording segment. Shared by the manual record button and the
+  /// scheduler; returns false when the segment could not be started.
+  Future<bool> startRecordingAt({
+    required int rate,
+    String? sessionId,
+    int? segment,
+    String? mode,
+    String? fileName,
+    bool keepScreenAwake = true,
+    bool scheduled = false,
+  }) async {
+    final id = _identifier;
+    if (id == null || _recording || (_scheduleRunning && !scheduled)) {
+      return false;
+    }
+
+    _error = null;
+    _lastSummary = null;
+    // A PPG stream is single-use: the 28 Hz heartbeat must be stopped before
+    // the 176 Hz recording stream can start.
+    await stopKeepAlive();
+
+    if (keepScreenAwake) {
+      try {
+        await WakelockPlus.enable();
+      } on Object {
+        // Not fatal: recording still works, the screen may just sleep.
+      }
+    }
+
+    final CsvRecorder recorder;
+    try {
+      recorder = await CsvRecorder.create(
+        deviceId: id,
+        deviceName: _device?.name ?? id,
+        firmware: _firmware,
+        sampleRate: rate,
+        expectedChannels: _channels,
+        ppgType: _ppgType ?? 'ppg3_ambient1',
+        sessionId: sessionId,
+        segment: segment,
+        mode: mode,
+        fileName: fileName,
+      );
+    } on Object catch (error) {
+      _error = '無法建立錄製檔：${describeError(error)}';
+      _log(_error!);
+      await _disableWakelock();
+      _notify();
+      return false;
+    }
+
+    _recorder = recorder;
+    _recording = true;
+    _sampleCount = 0;
+    _recordingStartedAt = DateTime.now();
+    _firstSampleTime = null;
+    _lastSampleTime = null;
+    _signal.clear();
+    _notify();
+
+    try {
+      _ppgSub = polar
+          .startPpgStreaming(id, settings: _buildSensorSetting(rate))
+          .listen(
+            _handlePpgData,
+            onError: (Object error, StackTrace stackTrace) {
+              _error = 'PPG 串流中斷：${describeError(error)}';
+              _log(_error!);
+              unawaited(stopRecording(hadError: true));
+            },
+            cancelOnError: true,
+          );
+    } on Object catch (error) {
+      _error = '無法開始 PPG 串流：${describeError(error)}';
+      _log(_error!);
+      await stopRecording(hadError: true);
+      return false;
+    }
+
+    _tickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+      if (_recording) {
+        _notify();
+      }
+    });
+
+    _log('開始錄製 $rate Hz（檔案 ${recorder.fileName}）');
+    return true;
+  }
+
+  void _handlePpgData(PolarPpgData data) {
+    if (!_recording || data.samples.isEmpty) {
+      return;
+    }
+    _ppgType = data.type.name;
+    _recorder?.addSamples(data.samples);
+
+    _sampleCount += data.samples.length;
+    _firstSampleTime ??= data.samples.first.timeStamp;
+    _lastSampleTime = data.samples.last.timeStamp;
+
+    for (final sample in data.samples) {
+      _signal.add(
+        sample.channelSamples.isEmpty ? 0 : sample.channelSamples.first,
+      );
+    }
+    if (_signal.length > 720) {
+      _signal.removeRange(0, _signal.length - 720);
+    }
+  }
+
+  Future<RecordingSummary?> stopRecording({bool hadError = false}) async {
+    if (!_recording) {
+      return null;
+    }
+
+    _recording = false;
+    _tickTimer?.cancel();
+    _tickTimer = null;
+
+    final subscription = _ppgSub;
+    _ppgSub = null;
+    if (subscription != null) {
+      try {
+        await subscription.cancel();
+      } on Object {
+        // Ignore.
+      }
+    }
+
+    final recorder = _recorder;
+    _recorder = null;
+
+    RecordingSummary? result;
+    if (recorder != null) {
+      final summary = await recorder.close();
+      if (hadError && summary.rows == 0) {
+        await _deleteRecording(summary.file);
+      } else {
+        result = summary;
+        _lastSummary = summary;
+        _filesEpoch++;
+        _log('錄製結束：${summary.description}');
+      }
+    }
+
+    await _disableWakelock();
+
+    _notify();
+    return result;
+  }
+
+  // --------------------------------------------------------------- storage
+
+  Future<List<RecordingFile>> listRecordings() async {
+    final dir = await CsvRecorder.recordingsDir();
+    final files = <RecordingFile>[];
+    await for (final entity in dir.list()) {
+      if (entity is! File || !entity.path.toLowerCase().endsWith('.csv')) {
+        continue;
+      }
+      final meta = File(
+        entity.path.replaceFirst(RegExp('.csv\$'), '.meta.json'),
+      );
+      Map<String, dynamic>? json;
+      if (await meta.exists()) {
+        try {
+          final decoded = jsonDecode(await meta.readAsString());
+          if (decoded is Map<String, dynamic>) {
+            json = decoded;
+          }
+        } on Object {
+          json = null;
+        }
+      }
+      files.add(
+        RecordingFile(
+          csv: entity,
+          meta: await meta.exists() ? meta : null,
+          sizeBytes: await entity.length(),
+          modified: await entity.lastModified(),
+          metaJson: json,
+        ),
+      );
+    }
+    files.sort((a, b) => b.modified.compareTo(a.modified));
+    return files;
+  }
+
+  Future<void> deleteRecording(RecordingFile recording) async {
+    try {
+      if (await recording.csv.exists()) {
+        await recording.csv.delete();
+      }
+      final meta = recording.meta;
+      if (meta != null && await meta.exists()) {
+        await meta.delete();
+      }
+    } on Object catch (error) {
+      _error = '刪除失敗：${describeError(error)}';
+    }
+    _filesEpoch++;
+    _notify();
+  }
+
+  Future<void> _deleteRecording(File csv) async {
+    try {
+      if (await csv.exists()) {
+        await csv.delete();
+      }
+      final meta = File(csv.path.replaceFirst(RegExp('.csv\$'), '.meta.json'));
+      if (await meta.exists()) {
+        await meta.delete();
+      }
+    } on Object {
+      // Ignore.
+    }
+  }
+
+  // ----------------------------------------------------------- device events
+
+  void _onDeviceDisconnected(PolarDeviceDisconnectedEvent event) {
+    if (event.info.deviceId != _identifier || _manualDisconnect) {
+      return;
+    }
+    _log('裝置已斷線');
+    if (_recording) {
+      unawaited(stopRecording());
+    }
+    if (_keepAliveSub != null) {
+      unawaited(stopKeepAlive());
+    }
+    _link = LinkState.idle;
+    _sdkModeEnabled = false;
+    _availableRates = <int>{};
+    _selectedRate = null;
+    _error ??= '與裝置的連線已中斷，請按「重新連線」。';
+    _notify();
+  }
+
+  void _log(String message) {
+    final now = DateTime.now();
+    _logs.add(
+      '${two(now.hour)}:${two(now.minute)}:${two(now.second)}  $message',
+    );
+    if (_logs.length > 200) {
+      _logs.removeAt(0);
+    }
+  }
+
+  void _notify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _tickTimer?.cancel();
+    _scanTimer?.cancel();
+    unawaited(_scanSub?.cancel() ?? Future<void>.value());
+    unawaited(_ppgSub?.cancel() ?? Future<void>.value());
+    unawaited(_keepAliveSub?.cancel() ?? Future<void>.value());
+    final recorder = _recorder;
+    _recorder = null;
+    if (recorder != null) {
+      unawaited(recorder.close());
+    }
+    for (final subscription in _subs) {
+      unawaited(subscription.cancel());
+    }
+    unawaited(polar.shutDown());
+    super.dispose();
+  }
+}
+
+/// Turns Polar SDK error codes into something readable.
+String describeError(Object error) {
+  if (error is TimeoutException) {
+    return '逾時（裝置沒有回應）';
+  }
+  final text = error.toString();
+  if (text.contains('ERROR_NOT_SUPPORTED')) {
+    return '裝置不支援此功能（通常代表韌體太舊）';
+  }
+  if (text.contains('ERROR_INVALID_STATE')) {
+    return '裝置狀態不允許（請先停止其他串流或錄影）';
+  }
+  if (text.contains('ERROR_DEVICE_NOT_CONNECTED')) {
+    return '裝置未連線';
+  }
+  if (text.contains('ERROR_TIMEOUT')) {
+    return '裝置回應逾時';
+  }
+  if (text.contains('ERROR_ALREADY_IN_STATE')) {
+    return '裝置已在該狀態';
+  }
+  if (text.contains('MissingPluginException')) {
+    return 'Polar 原生外掛未載入，請重新建置 App';
+  }
+  if (text.contains('SocketException')) {
+    return '藍牙連線中斷';
+  }
+  return text;
+}

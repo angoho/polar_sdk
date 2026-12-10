@@ -1,0 +1,36 @@
+name: polar_ppg_recorder
+description: >-
+  Record 176 Hz PPG from a Polar Verity Sense over BLE and store it as CSV on
+  the phone (Android and iOS).
+publish_to: none
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.12.0
+  flutter: ">=3.44.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Polar BLE SDK wrapper (Android + iOS).
+  polar: ^7.12.0
+
+  # Storage / export.
+  path_provider: ^2.1.6
+  share_plus: ^13.3.1
+
+  # Keep the screen awake while recording.
+  wakelock_plus: ^1.8.2
+
+  # Android foreground service for unattended scheduled recordings.
+  flutter_foreground_task: ^11.0.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  path_provider_platform_interface: ^2.1.2
+
+flutter:
+  uses-material-design: true
