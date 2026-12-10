@@ -1,5 +1,10 @@
 # Windows/macOS/Linux BLE stack (WinRT on Windows, CoreBluetooth on macOS, BlueZ on Linux)
 bleak>=0.22
 
+# Live monitor GUI (pc/monitor.py)
+PySide6>=6.6
+pyqtgraph>=0.13
+numpy>=1.26
+
 # Optional: only needed to plot the signal while capturing.
 # matplotlib>=3.8

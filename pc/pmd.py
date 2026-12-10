@@ -216,7 +216,7 @@ class PmdClient:
             return
         device_ns = int.from_bytes(data[1:9], "little")
         if self._time_offset is None:
-            self._time_offset = time_ns() - device_ns
+            self._time_offset = time.time_ns() - device_ns
         device_ns += self._time_offset
         if self.first_device_time_ns is None:
             self.first_device_time_ns = device_ns
@@ -323,5 +323,4 @@ __all__ = [
     "PmdClient",
     "PmdError",
     "error_name",
-    "time_ns",
 ]

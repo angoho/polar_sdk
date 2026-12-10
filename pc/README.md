@@ -85,6 +85,24 @@ macOS / Linux 也支援（分別走 CoreBluetooth / BlueZ），指令一樣。
 
 ## 3. 使用
 
+### 3.1 即時監視（推薦先跑這個）
+
+```powershell
+python pc\monitor.py
+```
+
+打開一個視窗：
+
+1. 按「重新掃描」→ 選擇 Polar 裝置
+2. 取樣率 176 Hz、可勾「同時寫 CSV」
+3. 按「**連線並開始**」→ 畫面出現 ppg0 / ppg1 / ppg2 / ambient 四條即時波形
+4. 標題列顯示 `rows=… · 176.0 Hz · packets=…`（實測取樣率落在 176 ± 2）
+5. 「波形視窗」可調 3~60 秒；「選擇存檔資料夾…」可改輸出位置
+
+按下「停止」會正確關閉串流並結束寫檔。
+
+### 3.2 指令式單次錄製
+
 ```powershell
 # 掃描（列出有名字的藍牙裝置，並自動認 PMD service）
 python pc\capture.py --list
@@ -175,12 +193,13 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 
 ## 6. 目前範圍
 
-✅ M1：單次錄製 / SDK mode / 176 Hz / CSV + meta（本版）
+✅ M1：單次錄製 / SDK mode / 176 Hz / CSV + meta
+✅ M3：即時監視 GUI（`pc/monitor.py`，四通道即時波形 + 標題列統計）
 
 尚未實作（之後再說）：
 
 * ⬜ 20 分收 / 20 分休的 PC 排程（PC 沒有 24 h 背景限制）
-* ⬜ GUI 與即時波形
+* ⬜ GUI 內建的錄製排程與段落索引
 * ⬜ 打包成 `.exe`
 
 限制：PC 是固定位置，感測器必須維持在幾公尺內；外出或睡在別的房間請用手機版。
