@@ -27,7 +27,6 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
-    QFormLayout,
     QHBoxLayout,
     QLabel,
     QMainWindow,
@@ -450,19 +449,25 @@ class MonitorWindow(QMainWindow):
 
         central = QWidget()
         layout = QVBoxLayout(central)
+        layout.setContentsMargins(2, 2, 2, 2)
+        layout.setSpacing(2)
 
-        form = QFormLayout()
+        # One compact settings row: most of the window belongs to the plots.
         self.device_box = QComboBox()
-        self.device_box.setMinimumWidth(280)
-        self.scan_button = QPushButton("重新掃描")
+        self.device_box.setMinimumWidth(200)
+        self.scan_button = QPushButton("掃描")
+        self.scan_button.setToolTip("重新掃描 Polar 裝置")
         self.rate_box = QComboBox()
         for rate in RATES:
             self.rate_box.addItem(f"{rate} Hz", rate)
-        self.record_check = QCheckBox("同時寫 CSV")
+        self.record_check = QCheckBox("寫 CSV")
+        self.record_check.setToolTip("同時錄 PPG 與 ACC 到 CSV")
         self.record_check.setChecked(True)
-        self.acc_check = QCheckBox("同時錄 ACC（加速度）")
+        self.acc_check = QCheckBox("ACC")
+        self.acc_check.setToolTip("同時錄加速度（52 Hz / 3 軸）")
         self.acc_check.setChecked(True)
-        self.dc_check = QCheckBox("PPG 去除 DC（放大微小波動）")
+        self.dc_check = QCheckBox("去 DC")
+        self.dc_check.setToolTip("畫面減去各通道平均值，放大 PPG 微小波動；CSV 不受影響")
         self.dc_check.setChecked(True)
         self.dc_check.toggled.connect(self._update_ppg_label)
         self.window_spin = QSpinBox()
@@ -470,27 +475,27 @@ class MonitorWindow(QMainWindow):
         self.window_spin.setValue(10)
         self.window_spin.setSuffix(" s")
 
-        device_row = QHBoxLayout()
-        device_row.addWidget(self.device_box, 1)
-        device_row.addWidget(self.scan_button)
-        form.addRow("裝置", device_row)
-        form.addRow("取樣率", self.rate_box)
-        form.addRow("波形視窗", self.window_spin)
-        form.addRow("存檔", self.record_check)
-        form.addRow("加速度", self.acc_check)
-        form.addRow("PPG 顯示", self.dc_check)
-        layout.addLayout(form)
-
-        buttons = QHBoxLayout()
-        self.start_button = QPushButton("連線並開始")
+        self.start_button = QPushButton("開始")
         self.stop_button = QPushButton("停止")
         self.stop_button.setEnabled(False)
-        self.export_button = QPushButton("選擇存檔資料夾…")
-        buttons.addWidget(self.start_button)
-        buttons.addWidget(self.stop_button)
-        buttons.addWidget(self.export_button)
-        buttons.addStretch(1)
-        layout.addLayout(buttons)
+        self.export_button = QPushButton("存檔資料夾")
+
+        controls = QHBoxLayout()
+        controls.setSpacing(6)
+        controls.addWidget(QLabel("裝置"))
+        controls.addWidget(self.device_box, 2)
+        controls.addWidget(self.scan_button)
+        controls.addWidget(QLabel("取樣"))
+        controls.addWidget(self.rate_box)
+        controls.addWidget(QLabel("視窗"))
+        controls.addWidget(self.window_spin)
+        controls.addWidget(self.record_check)
+        controls.addWidget(self.acc_check)
+        controls.addWidget(self.dc_check)
+        controls.addWidget(self.start_button)
+        controls.addWidget(self.stop_button)
+        controls.addWidget(self.export_button)
+        layout.addLayout(controls)
 
         pg.setConfigOptions(antialias=False, background="w", foreground="k")
         self.ppg_dc_label = QLabel("PPG DC（原始均值）：--")
@@ -578,7 +583,7 @@ class MonitorWindow(QMainWindow):
     def _update_ppg_label(self, remove_dc: bool) -> None:
         self.plot.setLabel(
             "left",
-            "PPG AC（原始值 − 通道均值）" if remove_dc else "PPG raw",
+            "PPG AC (減 DC)" if remove_dc else "PPG raw",
         )
 
     def _choose_out(self) -> None:
