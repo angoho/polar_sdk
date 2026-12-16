@@ -242,11 +242,20 @@ class WinRtGattClient:
 
     async def battery_level(self) -> int | None:
         try:
-            data = await self.read_gatt_char(
-                "00002a19-0000-1000-8000-00805f9b34fb"
-            )
-            return data[0] if data else None
-        except Exception:  # noqa: BLE001
+            char = self._char("00002a19-0000-1000-8000-00805f9b34fb")
+            try:
+                result = await asyncio.wait_for(
+                    char.read_value_async(BluetoothCacheMode.UNCACHED), self.timeout
+                )
+            except TypeError:  # older winrt bindings: no cache-mode argument
+                result = await asyncio.wait_for(
+                    char.read_value_async(), self.timeout
+                )
+            if int(result.status) != SUCCESS:
+                return None
+            value = bytes(result.value)
+            return value[0] if value else None
+        except Exception:  # noqa: BLE001 - battery is optional
             return None
 
 

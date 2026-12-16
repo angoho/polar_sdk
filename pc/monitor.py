@@ -118,6 +118,8 @@ class Engine(QObject):
         self.acc_sink: AccSink | None = None
         self.acc_state = "off"
         self.devices: list[dict] | None = None
+        self.battery_start: int | None = None
+        self.battery_stop: int | None = None
 
     # -- thread plumbing -----------------------------------------------------
 
@@ -142,6 +144,21 @@ class Engine(QObject):
     def wait_session_end(self, timeout: float = 20.0) -> bool:
         """Block until the BLE session stopped its streams and disconnected."""
         return self._session_done.wait(timeout)
+
+    @staticmethod
+    async def _battery(client) -> int | None:  # noqa: ANN001
+        """Read the battery level (0-100 %) from the standard BLE characteristic."""
+        try:
+            if hasattr(client, "battery_level"):
+                value = await asyncio.wait_for(client.battery_level(), timeout=5)
+                return int(value) if value is not None else None
+            data = await asyncio.wait_for(
+                client.read_gatt_char("00002a19-0000-1000-8000-00805f9b34fb"),
+                timeout=5,
+            )
+            return int(data[0]) if data else None
+        except Exception:  # noqa: BLE001 - battery is optional
+            return None
 
     # -- BLE session ---------------------------------------------------------
 
@@ -198,6 +215,8 @@ class Engine(QObject):
         self.acc_first_ns = None
         self.acc_last_ns = None
         self.acc_state = "off"
+        self.battery_start = None
+        self.battery_stop = None
         with self.lock:
             self.samples.clear()
             self.acc_samples.clear()
@@ -206,6 +225,7 @@ class Engine(QObject):
             client = make_client(address)
             await client.connect()
             self._client = client
+            self.battery_start = await self._battery(client)
             self._pmd = PmdClient(
                 client, ppg_callback=self._on_ppg, acc_callback=self._on_acc
             )
@@ -292,6 +312,9 @@ class Engine(QObject):
             await stop_quietly(self._pmd, "SDK")
             self._pmd = None
         if self._client is not None:
+            # Read the battery again before disconnecting, so the drop during
+            # this session can be shown when the user presses Stop.
+            self.battery_stop = await self._battery(self._client)
             try:
                 await self._client.disconnect()
             except Exception:  # noqa: BLE001
@@ -560,7 +583,13 @@ class MonitorWindow(QMainWindow):
 
         self.info_label = QLabel("等待連線…")
         self.info_label.setStyleSheet("color:#555;")
-        layout.addWidget(self.info_label)
+        self.battery_label = QLabel("電量：--")
+        self.battery_label.setStyleSheet("color:#555;")
+        status_row = QHBoxLayout()
+        status_row.setSpacing(10)
+        status_row.addWidget(self.info_label, 1)
+        status_row.addWidget(self.battery_label)
+        layout.addLayout(status_row)
 
         self.setCentralWidget(central)
 
@@ -607,6 +636,7 @@ class MonitorWindow(QMainWindow):
         self.stop_button.setEnabled(True)
         self._acc_warned = False
         self.acc_label.setText("ACC：等待資料…")
+        self.battery_label.setText("電量：讀取中…")
         self.engine.connect_stream(
             address,
             int(rate),
@@ -632,6 +662,19 @@ class MonitorWindow(QMainWindow):
     def _stopped(self) -> None:
         self.start_button.setEnabled(True)
         self.stop_button.setEnabled(False)
+        start, stop = self.engine.battery_start, self.engine.battery_stop
+        if start is not None and stop is not None:
+            delta = stop - start
+            change = "（無變化）" if delta == 0 else f"（{delta:+d}%）"
+            self.battery_label.setText(
+                f"電量：開始 {start}% → 停止 {stop}% {change}"
+            )
+        elif start is not None:
+            self.battery_label.setText(f"電量：開始 {start}%")
+        elif stop is not None:
+            self.battery_label.setText(f"電量：停止 {stop}%")
+        else:
+            self.battery_label.setText("電量：此裝置未提供")
 
     def _tick(self) -> None:
         self._tick_count += 1
@@ -687,6 +730,11 @@ class MonitorWindow(QMainWindow):
                 acc_arr[acc_mask], np.asarray(self.acc_mag)[acc_mask]
             )
         state = self.engine.snapshot()
+        if (
+            self.engine.battery_start is not None
+            and self.battery_label.text() == "電量：讀取中…"
+        ):
+            self.battery_label.setText(f"電量：開始 {self.engine.battery_start}%")
         if state["acc_rows"]:
             latest = (
                 [self.acc_data[index][-1] for index in range(3)]
@@ -823,6 +871,10 @@ def selftest(address: str) -> int:
     engine.stop_stream()
     if not engine.wait_session_end(25):
         print("warning: session did not stop cleanly", flush=True)
+    print(
+        f"battery: start={engine.battery_start}% stop={engine.battery_stop}%",
+        flush=True,
+    )
     print("selftest ok", flush=True)
     engine.shutdown()
     _ = app
