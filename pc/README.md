@@ -118,7 +118,8 @@ python pc\monitor.py
 1. 按「重新掃描」→ 選擇 Polar 裝置
 2. 取樣率 176 Hz；「同時寫 CSV」與「同時錄 ACC（加速度）」預設都勾選
 3. 按「**連線並開始**」→ 上方出現 ppg0 / ppg1 / ppg2 / ambient 四條即時波形，
-   中間是 ACC 三軸（x / y / z）與 |a| 波形
+   中間是 ACC 三軸（x / y / z）與 |a| 波形，波形下方有一列即時數值：
+   `ACC：x= +12  y= -34  z=+980 mG · |a|= 981.2 mG · 53.2 Hz`
 4. 標題列顯示 `rows=… · 176.0 Hz · packets=… · acc=… (52.0 Hz)`（實測取樣率落在 176 ± 2）
 5. 「波形視窗」可調 3~60 秒；「選擇存檔資料夾…」可改輸出位置
 
@@ -252,7 +253,7 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 ## 6. 目前範圍
 
 ✅ M1：單次錄製 / SDK mode / 176 Hz / CSV + meta
-✅ M3：即時監視 GUI（`pc/monitor.py`，四通道即時波形 + 標題列統計）
+✅ M3：即時監視 GUI（`pc/monitor.py`，四通道 PPG 波形 + ACC 三軸/|a| 波形 + ACC 即時數值 + 標題列統計）
 ✅ ACC：與 PPG 同時串流，另存 `*_acc.csv`（52 Hz / 16-bit / 8 G / 3 軸，單位 mG）
 ✅ 解碼正確性：以 Polar 官方 SDK 的 PPG / ACC 測試向量做單元測試（`python -m unittest test_pmd`，於 `pc\` 目錄執行）
 

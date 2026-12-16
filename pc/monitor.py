@@ -446,7 +446,7 @@ class MonitorWindow(QMainWindow):
         self.acc_t: list[float] = []
         self.acc_data: list[list[int]] = [[], [], []]
         self.acc_mag: list[float] = []
-        self.setWindowTitle("Polar Verity Sense · 176 Hz PPG 即時監視")
+        self.setWindowTitle("Polar Verity Sense · 176 Hz PPG + ACC 即時監視")
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -518,6 +518,14 @@ class MonitorWindow(QMainWindow):
         )
         layout.addWidget(self.acc_plot, 1)
 
+        # Numeric readout so the three axes are readable even when the plot is
+        # squeezed or the user is not wearing the sensor (near-constant |a|).
+        self.acc_label = QLabel("ACC：等待資料…（請勾選「同時錄 ACC」）")
+        acc_font = self.acc_label.font()
+        acc_font.setBold(True)
+        self.acc_label.setFont(acc_font)
+        layout.addWidget(self.acc_label)
+
         self.hr_label = QLabel("心跳：-- bpm · 品質：--")
         hr_font = self.hr_label.font()
         hr_font.setPointSize(16)
@@ -580,6 +588,7 @@ class MonitorWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self._acc_warned = False
+        self.acc_label.setText("ACC：等待資料…")
         self.engine.connect_stream(
             address,
             int(rate),
@@ -648,6 +657,23 @@ class MonitorWindow(QMainWindow):
                 acc_arr[acc_mask], np.asarray(self.acc_mag)[acc_mask]
             )
         state = self.engine.snapshot()
+        if state["acc_rows"]:
+            latest = (
+                [self.acc_data[index][-1] for index in range(3)]
+                if self.acc_data[0]
+                else [0, 0, 0]
+            )
+            magnitude = self.acc_mag[-1] if self.acc_mag else 0.0
+            recording = "  ·  寫檔中" if state["acc_recording"] else ""
+            self.acc_label.setText(
+                f"ACC：x={latest[0]:+5d}  y={latest[1]:+5d}  z={latest[2]:+5d} mG"
+                f"  ·  |a|={magnitude:7.1f} mG  ·  {state['acc_rate']:.1f} Hz"
+                f"{recording}"
+            )
+        elif state["acc_state"] == "unsupported":
+            self.acc_label.setText("ACC：此感測器不提供 ACC")
+        elif not self.acc_check.isChecked():
+            self.acc_label.setText("ACC：未啟用（勾選「同時錄 ACC」後重新連線）")
         if (
             not self._acc_warned
             and state["acc_state"] == "on"
