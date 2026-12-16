@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
 import threading
 from collections import deque
@@ -41,17 +42,35 @@ import pyqtgraph as pg
 from bleak import BleakScanner
 
 try:  # `python pc/monitor.py` and `python -m pc.monitor` both work.
-    from .capture import CHANNEL_MAP, DEFAULT_OUT, CsvSink, is_polar, make_client
+    from .capture import (
+        CHANNEL_MAP,
+        DEFAULT_OUT,
+        AccSink,
+        CsvSink,
+        is_polar,
+        make_client,
+        pick_acc_settings,
+    )
     from .pmd import PmdClient
     from .signal_quality import estimate_heart_rate
 except ImportError:  # pragma: no cover
-    from capture import CHANNEL_MAP, DEFAULT_OUT, CsvSink, is_polar, make_client
+    from capture import (
+        CHANNEL_MAP,
+        DEFAULT_OUT,
+        AccSink,
+        CsvSink,
+        is_polar,
+        make_client,
+        pick_acc_settings,
+    )
     from pmd import PmdClient
     from signal_quality import estimate_heart_rate
 
 SCAN_SECONDS = 10.0
 RATES = (176, 135, 55, 44, 28)
 CHANNEL_COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#7f7f7f")
+ACC_COLORS = ("#ff7f0e", "#9467bd", "#8c564b")
+
 
 
 # --------------------------------------------------------------------------- engine
@@ -72,18 +91,31 @@ class Engine(QObject):
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._stop: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
+        # Set once `_stream` has stopped the PMD streams and disconnected.
+        # Without it, closing the window would kill the loop before the sensor
+        # got its STOP commands, leaving the ACC stream stuck on the device.
+        self._session_done = threading.Event()
+        self._session_done.set()
         self._client = None
         self._pmd: PmdClient | None = None
         self._address: str | None = None
         self._rate = RATES[0]
 
         self.samples: deque[tuple[float, tuple[int, int, int, int]]] = deque()
+        self.acc_samples: deque[tuple[float, tuple[int, int, int]]] = deque()
         self.lock = threading.Lock()
         self.first_ns: int | None = None
         self.last_ns: int | None = None
         self.rows = 0
         self.packets = 0
         self.sink: CsvSink | None = None
+        self.acc_first_ns: int | None = None
+        self.acc_last_ns: int | None = None
+        self.acc_rows = 0
+        self.acc_packets = 0
+        self.acc_rate = 52
+        self.acc_sink: AccSink | None = None
+        self.acc_state = "off"
         self.devices: list[dict] | None = None
 
     # -- thread plumbing -----------------------------------------------------
@@ -105,6 +137,10 @@ class Engine(QObject):
     def shutdown(self) -> None:
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._loop.stop)
+
+    def wait_session_end(self, timeout: float = 20.0) -> bool:
+        """Block until the BLE session stopped its streams and disconnected."""
+        return self._session_done.wait(timeout)
 
     # -- BLE session ---------------------------------------------------------
 
@@ -134,31 +170,44 @@ class Engine(QObject):
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"掃描失敗：{type(exc).__name__}: {exc}")
 
-    def connect_stream(self, address: str, rate: int, record: bool) -> None:
+    def connect_stream(
+        self, address: str, rate: int, record: bool, acc: bool = True
+    ) -> None:
         if self._task is not None and not self._task.done():
             self.failed.emit("已經在串流中")
             return
         self._rate = rate
         self._address = address
-        self._submit(self._stream(address, rate, record))
+        self._session_done.clear()
+        self._submit(self._stream(address, rate, record, acc))
 
     def stop_stream(self) -> None:
         if self._loop is not None and self._stop is not None:
             self._loop.call_soon_threadsafe(self._stop.set)
 
-    async def _stream(self, address: str, rate: int, record: bool) -> None:
+    async def _stream(
+        self, address: str, rate: int, record: bool, acc: bool
+    ) -> None:
         self.rows = 0
         self.packets = 0
         self.first_ns = None
         self.last_ns = None
+        self.acc_rows = 0
+        self.acc_packets = 0
+        self.acc_first_ns = None
+        self.acc_last_ns = None
+        self.acc_state = "off"
         with self.lock:
             self.samples.clear()
+            self.acc_samples.clear()
         try:
             self.stage.emit("連線中…")
             client = make_client(address)
             await client.connect()
             self._client = client
-            self._pmd = PmdClient(client, ppg_callback=self._on_ppg)
+            self._pmd = PmdClient(
+                client, ppg_callback=self._on_ppg, acc_callback=self._on_acc
+            )
 
             available = await self._pmd.available_measurements()
             if "PPG" not in available:
@@ -173,16 +222,52 @@ class Engine(QObject):
             if rate not in rates:
                 raise RuntimeError(f"{rate} Hz 不支援，可用：{rates}")
 
+            acc_settings: dict[str, int] | None = None
+            if acc:
+                if "ACC" not in available:
+                    self.acc_state = "unsupported"
+                    self.stage.emit("此裝置不提供 ACC，只錄 PPG")
+                else:
+                    try:
+                        acc_available = await self._pmd.available_settings("ACC")
+                    except Exception as exc:  # noqa: BLE001
+                        self.acc_state = "unsupported"
+                        self.stage.emit(f"ACC 設定讀取失敗：{exc}")
+                    else:
+                        acc_settings = pick_acc_settings(acc_available, self.acc_rate)
+                        self.acc_rate = acc_settings["SAMPLE_RATE"]
+                        self.acc_state = "on"
+
             if record:
                 self._start_sink()
+                if acc_settings is not None:
+                    self._start_acc_sink()
 
+            stage_text = f"串流中：PPG {rate} Hz"
+            if acc_settings is not None:
+                try:
+                    await self._pmd.start_streaming("ACC", **acc_settings)
+                except Exception as exc:  # noqa: BLE001
+                    self.acc_state = "unsupported"
+                    self.stage.emit(f"ACC 啟動失敗，只錄 PPG：{exc}")
+                    acc_sink, self.acc_sink = self.acc_sink, None
+                    if acc_sink is not None:
+                        acc_sink.close()
+                else:
+                    stage_text += (
+                        f" + ACC {acc_settings['SAMPLE_RATE']} Hz / "
+                        f"{acc_settings['RESOLUTION']} bit / "
+                        f"{acc_settings['RANGE']} G"
+                    )
+            # PPG last: its data flood would otherwise delay the ACC START
+            # response on Windows by many seconds.
             await self._pmd.start_streaming(
                 "PPG",
                 SAMPLE_RATE=rate,
                 RESOLUTION=22,
                 CHANNELS=4,
             )
-            self.stage.emit(f"串流中：{rate} Hz")
+            self.stage.emit(stage_text)
 
             self._stop = asyncio.Event()
             while not self._stop.is_set():
@@ -193,6 +278,7 @@ class Engine(QObject):
             self.failed.emit(f"{type(exc).__name__}: {exc}")
         finally:
             await self._teardown()
+            self._session_done.set()
             self.streamStopped.emit()
 
     async def _teardown(self) -> None:
@@ -202,6 +288,13 @@ class Engine(QObject):
                 await asyncio.wait_for(self._pmd.stop_streaming("PPG"), timeout=5)
             except Exception:  # noqa: BLE001
                 pass
+            if self.acc_state == "on":
+                try:
+                    await asyncio.wait_for(
+                        self._pmd.stop_streaming("ACC"), timeout=5
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             self._pmd = None
         if self._client is not None:
             try:
@@ -213,6 +306,12 @@ class Engine(QObject):
         if sink is not None:
             sink.close()
             self.stage.emit(f"已存檔 {sink.path.name}（{sink.rows:,} rows）")
+        acc_sink, self.acc_sink = self.acc_sink, None
+        if acc_sink is not None:
+            acc_sink.close()
+            self.stage.emit(
+                f"已存檔 {acc_sink.path.name}（{acc_sink.rows:,} rows ACC）"
+            )
 
     def _start_sink(self) -> None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -220,6 +319,14 @@ class Engine(QObject):
         path = DEFAULT_OUT / f"PPG_{stamp}_PolarSense_{self._rate}Hz.csv"
         device = SimpleNamespace(name="Polar Sense", address=self._address)
         self.sink = CsvSink(path, self._rate, device)
+        self.stage.emit(f"寫檔：{path.name}")
+
+    def _start_acc_sink(self) -> None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        DEFAULT_OUT.mkdir(parents=True, exist_ok=True)
+        path = DEFAULT_OUT / f"ACC_{stamp}_PolarSense_{self.acc_rate}Hz.csv"
+        device = SimpleNamespace(name="Polar Sense", address=self._address)
+        self.acc_sink = AccSink(path, self.acc_rate, device)
         self.stage.emit(f"寫檔：{path.name}")
 
     # -- data path -----------------------------------------------------------
@@ -232,11 +339,12 @@ class Engine(QObject):
     ) -> None:
         received = time.time_ns()
         with self.lock:
-            if self.first_ns is None:
-                self.first_ns = frame_ns
-            self.last_ns = frame_ns
             count = len(samples)
             step = 1_000_000_000 / self._rate
+            first_sample = frame_ns - (count - 1) * step
+            if self.first_ns is None:
+                self.first_ns = int(first_sample)
+            self.last_ns = frame_ns
             base = self.first_ns
             for index, sample in enumerate(samples):
                 stamp = frame_ns - (count - 1 - index) * step
@@ -247,27 +355,70 @@ class Engine(QObject):
         if sink is not None:
             sink.add(samples, frame_ns, received)
 
+    def _on_acc(
+        self,
+        samples: list[tuple[int, int, int]],
+        frame_ns: int,
+        _rate: int,
+    ) -> None:
+        received = time.time_ns()
+        with self.lock:
+            count = len(samples)
+            step = 1_000_000_000 / self.acc_rate
+            first_sample = frame_ns - (count - 1) * step
+            if self.acc_first_ns is None:
+                self.acc_first_ns = int(first_sample)
+            self.acc_last_ns = frame_ns
+            base = self.acc_first_ns
+            for index, sample in enumerate(samples):
+                stamp = frame_ns - (count - 1 - index) * step
+                self.acc_samples.append(((stamp - base) / 1e9, sample))
+            self.acc_rows += count
+            self.acc_packets += 1
+            sink = self.acc_sink
+        if sink is not None:
+            sink.add(samples, frame_ns, received)
+
     def drain(self) -> list[tuple[float, tuple[int, int, int, int]]]:
         with self.lock:
             data = list(self.samples)
             self.samples.clear()
         return data
 
+    def drain_acc(self) -> list[tuple[float, tuple[int, int, int]]]:
+        with self.lock:
+            data = list(self.acc_samples)
+            self.acc_samples.clear()
+        return data
+
     def snapshot(self) -> dict:
         with self.lock:
             rows, packets = self.rows, self.packets
             first, last = self.first_ns, self.last_ns
+            acc_rows, acc_packets = self.acc_rows, self.acc_packets
+            acc_first, acc_last = self.acc_first_ns, self.acc_last_ns
         rate = 0.0
         if first is not None and last is not None and rows > 1:
             span = (last - first) / 1e9
             if span > 0:
                 rate = (rows - 1) / span
+        acc_rate = 0.0
+        if acc_first is not None and acc_last is not None and acc_rows > 1:
+            span = (acc_last - acc_first) / 1e9
+            if span > 0:
+                acc_rate = (acc_rows - 1) / span
         return {
             "rows": rows,
             "packets": packets,
             "rate": rate,
             "recording": self.sink is not None,
             "file": self.sink.path.name if self.sink else "",
+            "acc_rows": acc_rows,
+            "acc_packets": acc_packets,
+            "acc_rate": acc_rate,
+            "acc_recording": self.acc_sink is not None,
+            "acc_file": self.acc_sink.path.name if self.acc_sink else "",
+            "acc_state": self.acc_state,
         }
 
 
@@ -296,6 +447,9 @@ class MonitorWindow(QMainWindow):
         self.engine = engine
         self.t_data: list[float] = []
         self.ch_data: list[list[int]] = [[], [], [], []]
+        self.acc_t: list[float] = []
+        self.acc_data: list[list[int]] = [[], [], []]
+        self.acc_mag: list[float] = []
         self.setWindowTitle("Polar Verity Sense · 176 Hz PPG 即時監視")
 
         central = QWidget()
@@ -310,6 +464,8 @@ class MonitorWindow(QMainWindow):
             self.rate_box.addItem(f"{rate} Hz", rate)
         self.record_check = QCheckBox("同時寫 CSV")
         self.record_check.setChecked(True)
+        self.acc_check = QCheckBox("同時錄 ACC（加速度）")
+        self.acc_check.setChecked(True)
         self.window_spin = QSpinBox()
         self.window_spin.setRange(3, 60)
         self.window_spin.setValue(10)
@@ -322,6 +478,7 @@ class MonitorWindow(QMainWindow):
         form.addRow("取樣率", self.rate_box)
         form.addRow("波形視窗", self.window_spin)
         form.addRow("存檔", self.record_check)
+        form.addRow("加速度", self.acc_check)
         layout.addLayout(form)
 
         buttons = QHBoxLayout()
@@ -348,6 +505,22 @@ class MonitorWindow(QMainWindow):
             )
             self.curves.append(curve)
         layout.addWidget(self.plot, 3)
+
+        self.acc_plot = pg.PlotWidget()
+        self.acc_plot.addLegend(offset=(10, 10))
+        self.acc_plot.setLabel("left", "ACC (mG)")
+        self.acc_plot.setLabel("bottom", "秒（相對第一個 ACC 樣本）")
+        self.acc_plot.showGrid(x=True, y=True, alpha=0.2)
+        self.acc_curves = []
+        for index, name in enumerate(("acc_x", "acc_y", "acc_z")):
+            curve = self.acc_plot.plot(
+                pen=pg.mkPen(ACC_COLORS[index], width=1), name=name
+            )
+            self.acc_curves.append(curve)
+        self.acc_mag_curve = self.acc_plot.plot(
+            pen=pg.mkPen("#000000", width=1, style=Qt.DashLine), name="|a|"
+        )
+        layout.addWidget(self.acc_plot, 1)
 
         self.hr_label = QLabel("心跳：-- bpm · 品質：--")
         hr_font = self.hr_label.font()
@@ -396,6 +569,7 @@ class MonitorWindow(QMainWindow):
         if folder:
             import capture as capture_module
 
+            DEFAULT_OUT = Path(folder)
             capture_module.DEFAULT_OUT = Path(folder)
             self.info_label.setText(f"存檔資料夾：{folder}")
 
@@ -408,7 +582,12 @@ class MonitorWindow(QMainWindow):
         rate = self.rate_box.currentData()
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
-        self.engine.connect_stream(address, int(rate), self.record_check.isChecked())
+        self.engine.connect_stream(
+            address,
+            int(rate),
+            self.record_check.isChecked(),
+            self.acc_check.isChecked(),
+        )
 
     def _devices_found(self, devices: list) -> None:
         self.device_box.clear()
@@ -448,12 +627,43 @@ class MonitorWindow(QMainWindow):
             for index, curve in enumerate(self.curves):
                 values = np.asarray(self.ch_data[index])
                 curve.setData(t_arr[mask], values[mask])
+        acc_data = self.engine.drain_acc()
+        if acc_data:
+            for stamp, sample in acc_data:
+                self.acc_t.append(stamp)
+                for index in range(3):
+                    self.acc_data[index].append(sample[index])
+                self.acc_mag.append(math.sqrt(sum(value * value for value in sample)))
+            limit = self.window_spin.value() * 60 * 1.5
+            if len(self.acc_t) > limit:
+                cut = len(self.acc_t) - int(limit)
+                self.acc_t = self.acc_t[cut:]
+                self.acc_data = [channel[cut:] for channel in self.acc_data]
+                self.acc_mag = self.acc_mag[cut:]
+            window = self.window_spin.value()
+            acc_arr = np.asarray(self.acc_t)
+            acc_mask = acc_arr >= (acc_arr[-1] - window)
+            for index, curve in enumerate(self.acc_curves):
+                values = np.asarray(self.acc_data[index])
+                curve.setData(acc_arr[acc_mask], values[acc_mask])
+            self.acc_mag_curve.setData(
+                acc_arr[acc_mask], np.asarray(self.acc_mag)[acc_mask]
+            )
         state = self.engine.snapshot()
         if state["rows"]:
             suffix = f"  ·  寫檔 {state['file']}" if state["recording"] else ""
+            acc_text = ""
+            if state["acc_rows"]:
+                acc_text = (
+                    f"  ·  acc={state['acc_rows']:,} "
+                    f"({state['acc_rate']:.1f} Hz)"
+                )
+                if state["acc_recording"]:
+                    acc_text += " 寫檔"
             self.setWindowTitle(
                 f"Polar 176 Hz · rows={state['rows']:,} · "
-                f"{state['rate']:.2f} Hz · packets={state['packets']:,}{suffix}"
+                f"{state['rate']:.2f} Hz · packets={state['packets']:,}"
+                f"{acc_text}{suffix}"
             )
         if self._tick_count % 20 == 0:
             self._update_hr()
@@ -476,7 +686,10 @@ class MonitorWindow(QMainWindow):
         self.hr_label.setText(f"心跳：{shown} bpm · 品質：{quality}")
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
+        # Ask the worker to stop, then let it send PMD STOP + disconnect before
+        # the process (and the asyncio loop) goes away.
         self.engine.stop_stream()
+        self.engine.wait_session_end(20)
         self.engine.shutdown()
         super().closeEvent(event)
 
@@ -488,6 +701,8 @@ def selftest(address: str) -> int:
     """Headless check of the engine path (no GUI)."""
     app = QApplication.instance() or QApplication([])
     engine = Engine()
+    engine.failed.connect(lambda text: print("ERROR:", text, flush=True))
+    engine.stage.connect(lambda text: print("stage:", text, flush=True))
     engine.start()
     engine.scan()
     deadline = time.monotonic() + SCAN_SECONDS + 5
@@ -500,16 +715,26 @@ def selftest(address: str) -> int:
         return 2
     print("devices:", [(d["name"], d["address"]) for d in devices], flush=True)
     target = address or devices[0]["address"]
-    engine.connect_stream(target, 176, record=False)
-    deadline = time.monotonic() + 30
+    engine.connect_stream(target, 176, record=False, acc=True)
+    deadline = time.monotonic() + 60
     while engine.snapshot()["rows"] == 0 and time.monotonic() < deadline:
         time.sleep(0.2)
     state = engine.snapshot()
     if state["rows"] == 0:
         print("no samples received", flush=True)
         engine.stop_stream()
+        engine.wait_session_end(25)
         engine.shutdown()
         return 1
+    # ACC may start a little later than PPG; give it up to 8 s.
+    acc_deadline = time.monotonic() + 8
+    while True:
+        acc_state = engine.snapshot()
+        if acc_state["acc_rows"] > 0 or acc_state["acc_state"] != "on":
+            break
+        if time.monotonic() >= acc_deadline:
+            break
+        time.sleep(0.2)
     time.sleep(8)
     state = engine.snapshot()
     print(
@@ -517,8 +742,22 @@ def selftest(address: str) -> int:
         f"rate={state['rate']:.2f} Hz",
         flush=True,
     )
+    print(
+        f"acc_rows={state['acc_rows']:,} acc_packets={state['acc_packets']:,} "
+        f"acc_rate={state['acc_rate']:.2f} Hz state={state['acc_state']}",
+        flush=True,
+    )
+    engine.drain()
+    acc = engine.drain_acc()
+    if acc:
+        print(
+            f"first acc sample t={acc[0][0]:.3f} s "
+            f"(x,y,z)={acc[0][1]}",
+            flush=True,
+        )
     engine.stop_stream()
-    time.sleep(3)
+    if not engine.wait_session_end(25):
+        print("warning: session did not stop cleanly", flush=True)
     print("selftest ok", flush=True)
     engine.shutdown()
     _ = app

@@ -201,7 +201,42 @@ def main() -> int:
             f"p95={percentile(values, 0.95):10.0f}"
         )
 
+    # A wrong delta bit order (MSB-first instead of LSB-first) still produces
+    # plausible-looking waveforms, but every BLE packet boundary jumps by the
+    # accumulated error. Compare sample-to-sample jumps inside a packet with
+    # the jumps at packet boundaries to catch that class of bug.
+    primary = next(
+        (name for name in channel_names if name.startswith("ppg")),
+        channel_names[0] if channel_names else None,
+    )
+    boundary_ok: bool | None = None
+    boundary_line = ""
+    if primary:
+        values = channels[primary]
+        if len(values) == rows and len(phone_times) == rows:
+            diffs = [abs(b - a) for a, b in zip(values, values[1:])]
+            within: list[float] = []
+            edges: list[float] = []
+            for index, diff in enumerate(diffs):
+                row = index + 1  # diff spans row-1 -> row
+                if phone_times[row] != phone_times[row - 1]:
+                    edges.append(diff)
+                else:
+                    within.append(diff)
+            if len(within) >= 10 and len(edges) >= 5:
+                inside = statistics.median(within)
+                edge = statistics.median(edges)
+                ratio = edge / inside if inside else float("inf")
+                boundary_ok = ratio <= 3.0
+                boundary_line = (
+                    f"Packet boundary  : |diff| median {inside:,.0f} in-frame vs "
+                    f"{edge:,.0f} at boundaries (x{ratio:.2f}) -> "
+                    f"{'PASS' if boundary_ok else 'FAIL'}"
+                )
+
     print()
+    if boundary_line:
+        print(boundary_line)
     low = args.expected * (1 - args.tolerance)
     high = args.expected * (1 + args.tolerance)
     ok = low <= device["rate"] <= high
@@ -216,7 +251,14 @@ def main() -> int:
             "firmware is older than 2.1.0 (the device reports 176 Hz but "
             "streams 55 Hz)."
         )
-    return 0 if ok else 1
+    if boundary_ok is False:
+        print(
+            "Hint: sample values look corrupted. A decoder that reads the "
+            "compressed delta bits MSB-first (instead of LSB-first) produces "
+            "exactly this packet-boundary sawtooth. Re-record with an "
+            "up-to-date recorder."
+        )
+    return 0 if ok and boundary_ok is not False else 1
 
 
 if __name__ == "__main__":

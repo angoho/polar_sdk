@@ -7,6 +7,12 @@ Polar 官方 SDK 只有 Android / iOS，但 Verity Sense 的原始資料走公�
 **Polar Measurement Data（PMD）** BLE 協定；本工具用 `bleak` 直接實作這套協定，
 不需要官方 SDK、不需要配對、不需要 Mac。
 
+> ⚠️ **2026-12-16 之前用 PC 版錄的 CSV，時間軸正確但數值無效。**
+> 舊版把壓縮 delta 的位元順序讀成 MSB-first（正確是 LSB-first），
+> 波形會出現「每到封包邊界就跳一下」的鋸齒。請用本版重新錄製；
+> `tools\analyze_ppg_csv.py` 已加入封包邊界跳變檢查，會直接標示 `FAIL`。
+> 手機版走官方 SDK，不受影響。
+
 ---
 
 ## 1. 安裝（Windows 11）
@@ -55,20 +61,28 @@ Restart-Service bthserv -Force
 直接以配對裝置的 `DeviceInformation` id 連線（`from_id_async`），實測正常。
 macOS / Linux 仍走 bleak。
 
-### 實測結果（Verity Sense, 2026-12-10）
+### 實測結果（Verity Sense, 2026-12-16）
 
 ```
-Rows (samples)  : 12,240
+Rows (samples)  : 10,559
 Channels        : ppg0, ppg1, ppg2, ambient
-Device-clock rate : 175.230 Hz
-Sample interval   : median 5.682 ms  (expected 5.682 ms)  max 6.397 ms
+Device-clock rate : 175.251 Hz
+Sample interval   : median 5.682 ms  (expected 5.682 ms)  max 7.021 ms
 Gaps > 2.5x median: 0
-Duplicates / out-of-order: 0 / 0
-Result: device rate 175.230 Hz (172.5..179.5 Hz expected) -> PASS
+Packet boundary   : |diff| median 29 in-frame vs 28 at boundaries (x0.97) -> PASS
+Result: PASS
+
+ACC rows        : 3,460  span 64.8 s  rate 53.415 Hz
+ACC interval    : median 19.231 ms  max 19.231 ms  gaps 0
+ACC |a| (mG)    : median 962.9  (靜止放桌上，接近 1 g；移動時可到 3,800)
 ```
 
-> 175.23 Hz 而非 176.00：Polar 的 AFE 時脈本來就有漂移，手機版也是同樣
+> 175.25 Hz 而非 176.00：Polar 的 AFE 時脈本來就有漂移，手機版也是同樣
 > 數量級；median interval 正好 5.682 ms（= 176 Hz），資料本身是好的。
+> ACC 的 53.4 Hz 同理（標稱 52 Hz，同一顆時鐘的容差）。
+>
+> ACC 檔案比 PPG 長幾秒是正常的：ACC 先啟動、後停止，兩份檔案以同一個
+> 感測器時鐘標記，可直接對齊。
 
 macOS / Linux 也支援（分別走 CoreBluetooth / BlueZ），指令一樣。
 
@@ -94,12 +108,14 @@ python pc\monitor.py
 打開一個視窗：
 
 1. 按「重新掃描」→ 選擇 Polar 裝置
-2. 取樣率 176 Hz、可勾「同時寫 CSV」
-3. 按「**連線並開始**」→ 畫面出現 ppg0 / ppg1 / ppg2 / ambient 四條即時波形
-4. 標題列顯示 `rows=… · 176.0 Hz · packets=…`（實測取樣率落在 176 ± 2）
+2. 取樣率 176 Hz；「同時寫 CSV」與「同時錄 ACC（加速度）」預設都勾選
+3. 按「**連線並開始**」→ 上方出現 ppg0 / ppg1 / ppg2 / ambient 四條即時波形，
+   中間是 ACC 三軸（x / y / z）與 |a| 波形
+4. 標題列顯示 `rows=… · 176.0 Hz · packets=… · acc=… (52.0 Hz)`（實測取樣率落在 176 ± 2）
 5. 「波形視窗」可調 3~60 秒；「選擇存檔資料夾…」可改輸出位置
 
-按下「停止」會正確關閉串流並結束寫檔。
+按「停止」會正確關閉兩個串流並結束寫檔。若感測器不提供 ACC，狀態列會提示，
+只錄 PPG（不影響其他功能）。
 
 **怎麼確認訊號是「對的」**（視窗下半部就是做這件事）：
 
@@ -136,16 +152,20 @@ python pc\capture.py --duration 0
 | 參數 | 預設 | 說明 |
 | --- | --- | --- |
 | `--device` | 自動 | 名稱或 MAC 的 substring |
-| `--rate` | 176 | 取樣率；176 只在 SDK mode 提供 |
+| `--rate` | 176 | PPG 取樣率；176 只在 SDK mode 提供 |
 | `--duration` | 60 | 秒；`0` = 直到 Ctrl+C |
 | `--out` | `pc/data` | 輸出資料夾 |
 | `--scan-timeout` | 8 | 掃描秒數 |
 | `--resolution` / `--channels` | 22 / 4 | 一般不用改 |
+| `--no-acc` | 關 | 不要錄加速度 |
+| `--acc-rate` | 52 | 偏好的 ACC 取樣率；52 Hz 可用時優先，否則自動退而求其次 |
+
+ACC 的解析度 / 範圍 / 通道會自動選 **16-bit / 8 G / 3 軸**（感測器有提供時）。
 
 執行時每秒會印：
 
 ```
-   12.0s  rows=  2,112  packets=     33  device rate=176.03 Hz
+   12.0s  rows=  2,112  packets=     33  device rate=176.03 Hz  acc=     624 rows (52.01 Hz)
 ```
 
 **`device rate` 就是真正取樣率**，應落在 176 ± 2。
@@ -154,9 +174,10 @@ python pc\capture.py --duration 0
 
 1. 掃描 → 連線 → 讀韌體
 2. 對 PMD control point 下 `START SDK`（等同官方 SDK 開 SDK mode，LED 閃 R/G/B）
-3. 讀 PPG 可用設定，確認 176 Hz 存在
+3. 讀 PPG 與 ACC 可用設定，確認 176 Hz 存在並挑選 ACC 參數
 4. `START PPG`（176 Hz / 22 bit / 4 ch）→ 解碼 notify 訊框 → 寫 CSV
-5. 時間到 → `STOP PPG` → 中斷連線 → 寫完 meta.json
+5. `START ACC`（52 Hz / 16 bit / 8 G / 3 ch）→ 寫另一份 ACC CSV
+6. 時間到 → `STOP PPG` + `STOP ACC` → 中斷連線 → 寫完 meta.json
 
 ---
 
@@ -166,9 +187,10 @@ python pc\capture.py --duration 0
 pc\data\
   PPG_20261210_120000_Polar_Verity_Sense_176Hz.csv
   PPG_20261210_120000_Polar_Verity_Sense_176Hz.meta.json
+  ACC_20261210_120000_Polar_Verity_Sense_52Hz.csv
 ```
 
-CSV 欄位與手機版一致：
+PPG CSV 欄位與手機版一致：
 
 ```csv
 seq,device_time_utc,phone_time_utc,ppg0,ppg1,ppg2,ambient,status
@@ -180,13 +202,25 @@ seq,device_time_utc,phone_time_utc,ppg0,ppg1,ppg2,ambient,status
 * `phone_time_utc`：PC 收到 BLE notify 的時間；同一包的所有樣本共用。
 * `status`：PMD 壓縮 PPG 訊框沒有 per-sample status，故留空（手機版在這類訊框也是空的）。
 
+ACC CSV（與 PPG 同時錄，單位 milli-G）：
+
+```csv
+seq,device_time_utc,phone_time_utc,acc_x,acc_y,acc_z
+1,2026-12-10T04:00:00.000000Z,2026-12-10T04:00:00.021000Z,12,-987,254
+```
+
+* 時間戳與 PPG 使用**同一個感測器時鐘**，兩份檔案可直接對齊。
+* `meta.json` 的 `acc` 區塊記錄實際使用的取樣率 / 解析度 / 範圍 / 通道與行數。
+
 驗證：
 
 ```powershell
 python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 ```
 
-要看到 `Device-clock rate ≈ 176 Hz` 與 `Result: PASS`。
+要看到 `Device-clock rate ≈ 176 Hz`、`Packet boundary ... -> PASS` 與
+`Result: PASS`。若出現 `Packet boundary ... -> FAIL`，代表數值解碼有問題
+（本次修正前的舊版就是如此），請重新錄製。
 
 ---
 
@@ -199,7 +233,9 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 | 列出很多 unnamed 裝置 | 正常，周圍 BLE 攻擊/ beacon；工具會用 PMD service UUID 認 Polar |
 | `176 Hz is not available` | 韌體太舊（需 ≥ 1.1.5，建議 ≥ 2.1.0）或 SDK mode 沒開成功；用 Polar Flow 更新後重試 |
 | 有連線但 `rows=0` | 感測器沒戴 / 沒皮膚接觸；或 PMD 訊框格式不同，把 log 回報 |
+| `acc` 一直是 0 rows | 先看啟動時的 `ACC settings` / `ACC stream` 訊息。若顯示 `SUCCESS` 但永遠 0 rows，通常是上一次連線中斷時感測器沒收到 `STOP ACC`，ACC 串流卡在裝置端——把手環放上充電器一下（或長按按鈕關機再開）即可恢復；PPG 不受影響。程式已改為關窗/停止時一定先送 `STOP` 再斷線，避免再次發生 |
 | 實測 Hz 明顯低於 176 | 藍牙干擾（Wi-Fi 2.4G）；關 Wi-Fi 或靠近電腦；查 analyzer 的 `Gaps` |
+| analyzer 顯示 `Packet boundary ... FAIL` | 數值解碼錯誤（舊版 MSB-first bug）；更新程式後重新錄製 |
 | 配對後 GATT 全部讀不到（`0x80000013` / 操作被取消） | Windows 的 GATT session 卡住；重開機，再執行 `pair_windows.py --unpair-first` |
 | 錄到一半斷掉 | 筆電睡眠；`powercfg /change standby-timeout-ac 0` 並插電 |
 
@@ -209,11 +245,14 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 
 ✅ M1：單次錄製 / SDK mode / 176 Hz / CSV + meta
 ✅ M3：即時監視 GUI（`pc/monitor.py`，四通道即時波形 + 標題列統計）
+✅ ACC：與 PPG 同時串流，另存 `*_acc.csv`（52 Hz / 16-bit / 8 G / 3 軸，單位 mG）
+✅ 解碼正確性：以 Polar 官方 SDK 的 PPG / ACC 測試向量做單元測試（`python -m unittest test_pmd`，於 `pc\` 目錄執行）
 
 尚未實作（之後再說）：
 
 * ⬜ 20 分收 / 20 分休的 PC 排程（PC 沒有 24 h 背景限制）
 * ⬜ GUI 內建的錄製排程與段落索引
 * ⬜ 打包成 `.exe`
+* ⬜ PPG 與 ACC 的動作偽影（motion artifact）自動標記
 
 限制：PC 是固定位置，感測器必須維持在幾公尺內；外出或睡在別的房間請用手機版。

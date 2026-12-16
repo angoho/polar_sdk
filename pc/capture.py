@@ -39,6 +39,8 @@ if sys.platform == "win32":
 DEFAULT_OUT = Path(__file__).resolve().parent / "data"
 DEVICE_INFO_FIRMWARE = "00002a26-0000-1000-8000-00805f9b34fb"
 CHANNEL_MAP = ("ppg0", "ppg1", "ppg2", "ambient")
+ACC_CHANNEL_MAP = ("acc_x", "acc_y", "acc_z")
+ACC_PREFERRED_RATE = 52
 
 
 # --------------------------------------------------------------------------- helpers
@@ -70,8 +72,11 @@ def error(error: BaseException) -> str:
 # --------------------------------------------------------------------------- CSV sink
 
 
-class CsvSink:
+class PacketSink:
     """Writes one BLE packet at a time, mirroring the phone recorder."""
+
+    columns: tuple[str, ...] = ()
+    trailing_comma = False
 
     def __init__(self, path: Path, rate: int, device: BLEDevice) -> None:
         self.path = path
@@ -86,13 +91,14 @@ class CsvSink:
         self._last_flush = time.monotonic()
         self._buffer: list[str] = []
         self._file = path.open("w", encoding="utf-8", newline="", buffering=1 << 20)
-        self._file.write(
-            "seq,device_time_utc,phone_time_utc,ppg0,ppg1,ppg2,ambient,status\n"
-        )
+        header = ",".join(("seq", "device_time_utc", "phone_time_utc", *self.columns))
+        if self.trailing_comma:
+            header += ","
+        self._file.write(header + "\n")
 
     def add(
         self,
-        samples: list[tuple[int, int, int, int]],
+        samples: list[tuple[int, ...]],
         frame_ns: int,
         received_ns: int,
     ) -> None:
@@ -115,10 +121,10 @@ class CsvSink:
             values = ",".join(str(value) for value in sample)
             # status is empty: PMD compressed PPG frames carry no per-sample
             # status bits, matching the phone app for these frames.
-            line = (
-                f"{self.rows},{iso_utc(stamp)},{phone_time},{values},\n"
-            )
-            self._buffer.append(line)
+            line = f"{self.rows},{iso_utc(stamp)},{phone_time},{values}"
+            if self.trailing_comma:
+                line += ","
+            self._buffer.append(line + "\n")
         if time.monotonic() - self._last_flush >= 2:
             self.flush()
 
@@ -144,6 +150,46 @@ class CsvSink:
         return (self.rows - 1) / span if span > 0 else 0.0
 
 
+class CsvSink(PacketSink):
+    """PPG CSV: same eight columns as the Android/iOS app."""
+
+    columns = CHANNEL_MAP
+    trailing_comma = True
+
+
+class AccSink(PacketSink):
+    """ACC CSV: three axes in milli-G, one row per accelerometer sample."""
+
+    columns = ACC_CHANNEL_MAP
+
+
+def pick_acc_settings(available: dict[str, Any], requested: int) -> dict[str, int]:
+    """Choose 52 Hz / 16 bit / 8 G / 3 channels when the sensor offers them."""
+    rates = available.get("SAMPLE_RATE") or []
+    resolutions = available.get("RESOLUTION") or []
+    ranges = available.get("RANGE") or []
+    channel_options = available.get("CHANNELS") or []
+    if requested in rates:
+        rate = requested
+    elif ACC_PREFERRED_RATE in rates:
+        rate = ACC_PREFERRED_RATE
+    else:
+        rate = max(rates) if rates else requested
+    resolution = (
+        16 if 16 in resolutions else (max(resolutions) if resolutions else 16)
+    )
+    range_g = 8 if 8 in ranges else (max(ranges) if ranges else 8)
+    channels = (
+        3 if 3 in channel_options else (max(channel_options) if channel_options else 3)
+    )
+    return {
+        "SAMPLE_RATE": int(rate),
+        "RESOLUTION": int(resolution),
+        "RANGE": int(range_g),
+        "CHANNELS": int(channels),
+    }
+
+
 def write_meta(
     path: Path,
     sink: CsvSink,
@@ -154,6 +200,8 @@ def write_meta(
     started_at: str,
     started_utc: str,
     finished: bool,
+    acc_sink: AccSink | None = None,
+    acc_settings: dict[str, int] | None = None,
 ) -> None:
     meta: dict[str, Any] = {
         "app": "polar_ppg_recorder",
@@ -184,7 +232,43 @@ def write_meta(
             "compressed PPG frame has no per-sample status field, so status is "
             "empty. Same schema as the Android/iOS app."
         ),
+        "acc": None,
     }
+    if acc_sink is not None and acc_settings is not None:
+        acc_meta: dict[str, Any] = {
+            "enabled": True,
+            "csv": acc_sink.path.name,
+            "requested_sample_rate_hz": acc_settings["SAMPLE_RATE"],
+            "resolution_bit": acc_settings["RESOLUTION"],
+            "range_g": acc_settings["RANGE"],
+            "channels": acc_settings["CHANNELS"],
+            "channel_map": list(ACC_CHANNEL_MAP),
+            "unit": "mG",
+            "csv_columns": [
+                "seq",
+                "device_time_utc",
+                "phone_time_utc",
+                *ACC_CHANNEL_MAP,
+            ],
+            "notes": (
+                "Raw accelerometer samples in milli-G. device_time_utc uses the "
+                "same sensor clock as the PPG CSV, so both files can be aligned "
+                "directly. Recorded simultaneously with PPG."
+            ),
+        }
+        if finished:
+            acc_meta.update(
+                rows=acc_sink.rows,
+                bytes=acc_sink.bytes,
+                duration_s=(
+                    (acc_sink.last_ns - acc_sink.first_ns) / 1e9
+                    if acc_sink.first_ns is not None
+                    and acc_sink.last_ns is not None
+                    else 0.0
+                ),
+                effective_rate_hz=round(acc_sink.measured_rate, 3),
+            )
+        meta["acc"] = acc_meta
     if finished:
         meta.update(
             rows=sink.rows,
@@ -321,12 +405,17 @@ async def run(args: argparse.Namespace) -> int:
 
         # Captured in the notify callback; mirrors the phone's packet stamp.
         sink: CsvSink | None = None
+        acc_sink: AccSink | None = None
 
         def on_ppg(samples: list[tuple[int, int, int, int]], frame_ns: int, _rate: int) -> None:
             if sink is not None:
                 sink.add(samples, frame_ns, time.time_ns())
 
-        pmd = PmdClient(client, ppg_callback=on_ppg)
+        def on_acc(samples: list[tuple[int, int, int]], frame_ns: int, _rate: int) -> None:
+            if acc_sink is not None:
+                acc_sink.add(samples, frame_ns, time.time_ns())
+
+        pmd = PmdClient(client, ppg_callback=on_ppg, acc_callback=on_acc)
 
         try:
             available = await pmd.available_measurements()
@@ -365,6 +454,35 @@ async def run(args: argparse.Namespace) -> int:
             )
             return 2
 
+        acc_settings: dict[str, int] | None = None
+        if args.no_acc:
+            print("ACC: disabled (--no-acc).")
+        elif "ACC" not in available:
+            print("ACC: this device does not expose accelerometer data over PMD.")
+        else:
+            try:
+                acc_available = await pmd.available_settings("ACC")
+            except PmdError as exc:
+                print(f"ACC settings unavailable: {error(exc)}")
+            else:
+                acc_settings = pick_acc_settings(acc_available, args.acc_rate)
+                print(
+                    "ACC settings: "
+                    f"rate={acc_available.get('SAMPLE_RATE', [])}, "
+                    f"resolution={acc_available.get('RESOLUTION', [])}, "
+                    f"range={acc_available.get('RANGE', [])}, "
+                    f"channels={acc_available.get('CHANNELS', [])} -> "
+                    f"{acc_settings['SAMPLE_RATE']} Hz / "
+                    f"{acc_settings['RESOLUTION']} bit / "
+                    f"{acc_settings['RANGE']} G / "
+                    f"{acc_settings['CHANNELS']} ch"
+                )
+                if acc_settings["SAMPLE_RATE"] != args.acc_rate and args.acc_rate:
+                    print(
+                        f"Note: {args.acc_rate} Hz is not offered; "
+                        f"using {acc_settings['SAMPLE_RATE']} Hz."
+                    )
+
         started_at = local_iso()
         started_utc = utc_iso()
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -376,18 +494,66 @@ async def run(args: argparse.Namespace) -> int:
         meta_path = csv_path.with_suffix(".meta.json")
         session_id = f"pc_{stamp}"
         sink = CsvSink(csv_path, args.rate, device)
+        if acc_settings is not None:
+            acc_path = args.out / (
+                f"ACC_{stamp}_{safe_name}_{acc_settings['SAMPLE_RATE']}Hz.csv"
+            )
+            acc_sink = AccSink(acc_path, acc_settings["SAMPLE_RATE"], device)
         write_meta(
             meta_path, sink, args.rate, device, firmware, session_id,
             started_at, started_utc, finished=False,
+            acc_sink=acc_sink, acc_settings=acc_settings,
         )
         print(f"Writing: {csv_path}")
+        if acc_sink is not None and acc_settings is not None:
+            pmd.acc_rate = acc_settings["SAMPLE_RATE"]
+            print(f"Writing: {acc_sink.path}")
 
-        code, message = await pmd.start_streaming(
-            "PPG",
-            SAMPLE_RATE=args.rate,
-            RESOLUTION=args.resolution,
-            CHANNELS=args.channels,
-        )
+        # Start the clock before issuing START. The sensor begins streaming
+        # immediately, while its control-point response can lag many seconds
+        # behind the data on Windows; timing the recording around that response
+        # would add the whole lag to the requested duration.
+        started = time.monotonic()
+
+        # Start the low-rate ACC stream first. Starting it after PPG means the
+        # control-point write has to queue behind the incoming PPG packets; on
+        # Windows that can delay the START response by many seconds.
+        acc_started = False
+        if acc_sink is not None and acc_settings is not None:
+            try:
+                code, message = await pmd.start_streaming("ACC", **acc_settings)
+            except PmdError as exc:
+                print(f"ACC failed, continuing with PPG only: {error(exc)}")
+                acc_sink.close()
+                acc_sink = None
+                acc_settings = None
+                pmd.acc_callback = None
+                write_meta(
+                    meta_path, sink, args.rate, device, firmware, session_id,
+                    started_at, started_utc, finished=False,
+                )
+            else:
+                acc_started = True
+                print(f"ACC stream: {message}")
+
+        try:
+            code, message = await pmd.start_streaming(
+                "PPG",
+                SAMPLE_RATE=args.rate,
+                RESOLUTION=args.resolution,
+                CHANNELS=args.channels,
+            )
+        except PmdError as exc:
+            print(f"Cannot start PPG: {error(exc)}")
+            if acc_started:
+                try:
+                    await asyncio.wait_for(pmd.stop_streaming("ACC"), timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+            sink.close()
+            if acc_sink is not None:
+                acc_sink.close()
+            return 2
         print(f"PPG stream: {message}")
 
         loop = asyncio.get_running_loop()
@@ -397,13 +563,25 @@ async def run(args: argparse.Namespace) -> int:
         except (NotImplementedError, RuntimeError):
             pass
 
-        started = time.monotonic()
-        next_report = started + 1.0
+        next_report = 1.0
         warned = False
         try:
             while True:
-                elapsed = time.monotonic() - started
-                if args.duration > 0 and elapsed >= args.duration:
+                wall = time.monotonic() - started
+                # Count recorded sensor time, not wall-clock time: the sensor
+                # starts streaming before its START response arrives, and that
+                # response can lag ~20 s on Windows.
+                span = (
+                    (sink.last_ns - sink.first_ns) / 1e9
+                    if sink.rows > 1 and sink.first_ns is not None
+                    and sink.last_ns is not None
+                    else 0.0
+                )
+                if args.duration > 0 and span >= args.duration:
+                    break
+                # Safety net: never wait forever if the stream is silent.
+                if args.duration > 0 and wall >= args.duration + 60:
+                    print("WARNING: duration reached without enough samples.")
                     break
                 try:
                     await asyncio.wait_for(stop.wait(), timeout=0.25)
@@ -411,14 +589,21 @@ async def run(args: argparse.Namespace) -> int:
                     break
                 except TimeoutError:
                     pass
-                if elapsed >= next_report:
-                    next_report = elapsed + started + 1.0
+                if wall >= next_report:
+                    next_report = wall + 1.0
                     rate = sink.measured_rate
+                    acc_text = ""
+                    if acc_sink is not None:
+                        acc_text = (
+                            f"  acc={acc_sink.rows:>8,} rows "
+                            f"({acc_sink.measured_rate:5.2f} Hz)"
+                        )
                     print(
-                        f"  {elapsed:6.1f}s  rows={sink.rows:>9,}  "
+                        f"  {span:6.1f}s  rows={sink.rows:>9,}  "
                         f"packets={sink.packets:>7,}  device rate={rate:7.2f} Hz"
+                        f"{acc_text}"
                     )
-                if not warned and sink.rows == 0 and elapsed > 8:
+                if not warned and sink.rows == 0 and wall > 8:
                     warned = True
                     print(
                         "WARNING: no PPG samples after 8 s. Check that the "
@@ -429,12 +614,20 @@ async def run(args: argparse.Namespace) -> int:
             try:
                 await asyncio.wait_for(pmd.stop_streaming("PPG"), timeout=5)
             except Exception as exc:
-                print(f"Stop stream: {error(exc)}")
+                print(f"Stop PPG stream: {error(exc)}")
+            if acc_sink is not None:
+                try:
+                    await asyncio.wait_for(pmd.stop_streaming("ACC"), timeout=5)
+                except Exception as exc:
+                    print(f"Stop ACC stream: {error(exc)}")
 
         sink.close()
+        if acc_sink is not None:
+            acc_sink.close()
         write_meta(
             meta_path, sink, args.rate, device, firmware, session_id,
             started_at, started_utc, finished=True,
+            acc_sink=acc_sink, acc_settings=acc_settings,
         )
 
     print()
@@ -442,6 +635,9 @@ async def run(args: argparse.Namespace) -> int:
     print(f"Duration   : {(sink.last_ns - sink.first_ns) / 1e9:.2f} s" if sink.first_ns and sink.last_ns else "Duration   : 0 s")
     print(f"Measured   : {sink.measured_rate:.3f} Hz (requested {args.rate})")
     print(f"CSV        : {sink.path}")
+    if acc_sink is not None:
+        print(f"ACC rows   : {acc_sink.rows:,} @ {acc_sink.measured_rate:.3f} Hz")
+        print(f"ACC CSV    : {acc_sink.path}")
     print(f"Meta       : {meta_path}")
     print(f"Verify     : python tools\\analyze_ppg_csv.py \"{sink.path}\"")
     return 0
@@ -455,6 +651,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--rate", type=int, default=176, help="PPG sample rate (default 176)")
     parser.add_argument("--resolution", type=int, default=22)
     parser.add_argument("--channels", type=int, default=4)
+    parser.add_argument(
+        "--no-acc",
+        action="store_true",
+        help="do not record the accelerometer stream",
+    )
+    parser.add_argument(
+        "--acc-rate",
+        type=int,
+        default=ACC_PREFERRED_RATE,
+        help=f"preferred ACC sample rate; 52 Hz used when available (default {ACC_PREFERRED_RATE})",
+    )
     parser.add_argument(
         "--duration",
         type=float,

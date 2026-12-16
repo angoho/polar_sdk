@@ -47,8 +47,9 @@ ERRORS = (
     "DEVICE IN CHARGER",
 )
 
-# (measurement name, frame type) pairs we know how to unpack.
+# Frame types we know how to unpack.
 PPG_FRAMES = (0x80, 0x00)
+ACC_FRAMES = (0x00, 0x01, 0x02, 0x80, 0x81)
 
 
 class PmdError(RuntimeError):
@@ -56,6 +57,7 @@ class PmdError(RuntimeError):
 
 
 PpgCallback = Callable[[list[tuple[int, int, int, int]], int, int], None]
+AccCallback = Callable[[list[tuple[int, int, int]], int, int], None]
 
 
 class PmdClient:
@@ -66,10 +68,13 @@ class PmdClient:
         client: BleakClient,
         ppg_callback: PpgCallback | None = None,
         raw_callback: Callable[[str, int, bytes], None] | None = None,
+        acc_callback: AccCallback | None = None,
     ) -> None:
         self.client = client
         self.ppg_callback = ppg_callback
         self.raw_callback = raw_callback
+        self.acc_callback = acc_callback
+        self.acc_rate = 52
         self._lock = asyncio.Lock()
         self._response_ready = asyncio.Event()
         self._response: bytearray | None = None
@@ -80,6 +85,9 @@ class PmdClient:
         self.frames = 0
         self.samples = 0
         self.frame_types: dict[int, int] = {}
+        self.acc_frames = 0
+        self.acc_samples = 0
+        self.acc_frame_types: dict[int, int] = {}
 
     # ------------------------------------------------------------- subscribe
 
@@ -235,13 +243,42 @@ class PmdClient:
             self.frame_types[frame_type] = self.frame_types.get(frame_type, 0) + 1
             if self.ppg_callback is not None:
                 self.ppg_callback(samples, device_ns, 176)
+        elif measurement == "ACC" and frame_type in ACC_FRAMES:
+            try:
+                acc_samples = self._decode_acc(data, frame_type)
+            except (ValueError, IndexError):
+                return
+            if not acc_samples:
+                return
+            self.acc_frames += 1
+            self.acc_samples += len(acc_samples)
+            self.acc_frame_types[frame_type] = (
+                self.acc_frame_types.get(frame_type, 0) + 1
+            )
+            if self.acc_callback is not None:
+                self.acc_callback(acc_samples, device_ns, self.acc_rate)
         elif self.raw_callback is not None:
             self.raw_callback(measurement, device_ns, bytes(data))
 
     @staticmethod
-    def _signed(bits: str) -> int:
-        value = int(bits, 2)
-        if bits and bits[0] == "1":
+    def _lsb_bits(data: bytes) -> list[int]:
+        """Wire order of a Polar delta block: LSB of each byte first.
+
+        The official SDK (``BlePMDClient.parseDeltaFrame``) builds values the
+        same way: bit 0 of the stream becomes bit 0 of the sample.
+        """
+        bits: list[int] = []
+        for byte in data:
+            for shift in range(8):
+                bits.append((byte >> shift) & 1)
+        return bits
+
+    @staticmethod
+    def _signed_lsb(bits: list[int]) -> int:
+        value = 0
+        for index, bit in enumerate(bits):
+            value |= bit << index
+        if bits and bits[-1]:
             value -= 1 << len(bits)
         return value
 
@@ -253,8 +290,8 @@ class PmdClient:
 
         PPG is 22 bit resolution packed into 3 bytes per channel.  Frames of
         type 0x80 carry one signed 24-bit reference sample per channel followed
-        by delta packets: [bit width][sample count][bit-packed deltas].  The
-        bit stream is read MSB-first, matching Polar's specification.
+        by delta packets: [bit width][sample count][bit-packed deltas].  Delta
+        bits are packed LSB-first, matching Polar's SDK.
         """
         channels = 4
         bytes_per_channel = 3
@@ -295,19 +332,91 @@ class PmdClient:
             total_bytes = math.ceil(total_bits / 8)
             if offset + total_bytes > len(data):
                 break
-            bit_string = "".join(f"{byte:08b}" for byte in data[offset : offset + total_bytes])
+            bits = PmdClient._lsb_bits(bytes(data[offset : offset + total_bytes]))
             offset += total_bytes
             for sample_index in range(count):
                 sample = []
                 for channel in range(channels):
                     start = (sample_index * channels + channel) * width
-                    bits = bit_string[start : start + width]
-                    if len(bits) < width:
+                    chunk = bits[start : start + width]
+                    if len(chunk) < width:
                         return samples
-                    values[channel] += PmdClient._signed(bits)
+                    values[channel] += PmdClient._signed_lsb(chunk)
                     sample.append(values[channel])
                 samples.append(tuple(sample))  # type: ignore[arg-type]
         return samples
+
+    @staticmethod
+    def _decode_acc(
+        data: bytearray, frame_type: int
+    ) -> list[tuple[int, int, int]]:
+        """Return (x, y, z) accelerometer samples in milli-G.
+
+        Raw frames: 0x00 = 8-bit, 0x01 = 16-bit, 0x02 = 24-bit per channel.
+        Compressed type 1 (0x81) uses a 16-bit reference sample followed by
+        LSB-first delta blocks.  Compressed type 0 (0x80) is a legacy format
+        that needs a device-specific scale factor, so it is not decoded here.
+        """
+        channels = 3
+        if frame_type in (0x00, 0x01, 0x02):
+            width = (1, 2, 3)[frame_type]
+            sample_bytes = channels * width
+            samples: list[tuple[int, int, int]] = []
+            offset = 10
+            while offset + sample_bytes <= len(data):
+                samples.append(
+                    tuple(
+                        int.from_bytes(
+                            data[offset + i * width : offset + (i + 1) * width],
+                            "little",
+                            signed=True,
+                        )
+                        for i in range(channels)
+                    )
+                )
+                offset += sample_bytes
+            return samples
+
+        if frame_type != 0x81:
+            return []
+
+        width = 2  # 16-bit reference samples
+        header = 10 + channels * width
+        if len(data) < header + 2:
+            return []
+        values = [
+            int.from_bytes(
+                data[10 + i * width : 10 + (i + 1) * width],
+                "little",
+                signed=True,
+            )
+            for i in range(channels)
+        ]
+        acc_samples: list[tuple[int, int, int]] = [tuple(values)]  # type: ignore[assignment]
+        offset = header
+        while offset + 2 <= len(data):
+            delta_width = data[offset]
+            count = data[offset + 1]
+            offset += 2
+            if delta_width == 0 or count == 0 or delta_width > 32:
+                break
+            total_bits = delta_width * channels * count
+            total_bytes = math.ceil(total_bits / 8)
+            if offset + total_bytes > len(data):
+                break
+            bits = PmdClient._lsb_bits(bytes(data[offset : offset + total_bytes]))
+            offset += total_bytes
+            for sample_index in range(count):
+                sample = []
+                for channel in range(channels):
+                    start = (sample_index * channels + channel) * delta_width
+                    chunk = bits[start : start + delta_width]
+                    if len(chunk) < delta_width:
+                        return acc_samples
+                    values[channel] += PmdClient._signed_lsb(chunk)
+                    sample.append(values[channel])
+                acc_samples.append(tuple(sample))  # type: ignore[arg-type]
+        return acc_samples
 
 
 def error_name(code: int) -> str:
