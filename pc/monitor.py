@@ -50,6 +50,7 @@ try:  # `python pc/monitor.py` and `python -m pc.monitor` both work.
         is_polar,
         make_client,
         pick_acc_settings,
+        stop_quietly,
     )
     from .pmd import PmdClient
     from .signal_quality import estimate_heart_rate
@@ -62,6 +63,7 @@ except ImportError:  # pragma: no cover
         is_polar,
         make_client,
         pick_acc_settings,
+        stop_quietly,
     )
     from pmd import PmdClient
     from signal_quality import estimate_heart_rate
@@ -284,17 +286,11 @@ class Engine(QObject):
     async def _teardown(self) -> None:
         self._stop = None
         if self._pmd is not None:
-            try:
-                await asyncio.wait_for(self._pmd.stop_streaming("PPG"), timeout=5)
-            except Exception:  # noqa: BLE001
-                pass
-            if self.acc_state == "on":
-                try:
-                    await asyncio.wait_for(
-                        self._pmd.stop_streaming("ACC"), timeout=5
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
+            # Always send both STOPs: a stream started by an earlier, aborted
+            # session may still be running on the sensor.
+            await stop_quietly(self._pmd, "PPG")
+            await stop_quietly(self._pmd, "ACC")
+            await stop_quietly(self._pmd, "SDK")
             self._pmd = None
         if self._client is not None:
             try:
@@ -562,6 +558,7 @@ class MonitorWindow(QMainWindow):
         self._timer.timeout.connect(self._tick)
         self._timer.start()
         self._tick_count = 0
+        self._acc_warned = False
 
     def _choose_out(self) -> None:
         global DEFAULT_OUT  # noqa: F824
@@ -582,6 +579,7 @@ class MonitorWindow(QMainWindow):
         rate = self.rate_box.currentData()
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
+        self._acc_warned = False
         self.engine.connect_stream(
             address,
             int(rate),
@@ -650,6 +648,17 @@ class MonitorWindow(QMainWindow):
                 acc_arr[acc_mask], np.asarray(self.acc_mag)[acc_mask]
             )
         state = self.engine.snapshot()
+        if (
+            not self._acc_warned
+            and state["acc_state"] == "on"
+            and state["acc_rows"] == 0
+            and state["rows"] > 176 * 6
+        ):
+            self._acc_warned = True
+            self.info_label.setText(
+                "⚠️ ACC 已啟動但收不到資料：感測器可能卡住，"
+                "請放上充電器一下或關機重開再試（PPG 不受影響）"
+            )
         if state["rows"]:
             suffix = f"  ·  寫檔 {state['file']}" if state["recording"] else ""
             acc_text = ""

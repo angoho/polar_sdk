@@ -177,7 +177,7 @@ ACC 的解析度 / 範圍 / 通道會自動選 **16-bit / 8 G / 3 軸**（感測
 3. 讀 PPG 與 ACC 可用設定，確認 176 Hz 存在並挑選 ACC 參數
 4. `START PPG`（176 Hz / 22 bit / 4 ch）→ 解碼 notify 訊框 → 寫 CSV
 5. `START ACC`（52 Hz / 16 bit / 8 G / 3 ch）→ 寫另一份 ACC CSV
-6. 時間到 → `STOP PPG` + `STOP ACC` → 中斷連線 → 寫完 meta.json
+6. 時間到 → `STOP PPG` + `STOP ACC` + `STOP SDK` → 中斷連線 → 寫完 meta.json
 
 ---
 

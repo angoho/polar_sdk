@@ -69,6 +69,14 @@ def error(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+async def stop_quietly(pmd: PmdClient, measurement: str) -> None:
+    """Best-effort PMD STOP, used on error paths and during teardown."""
+    try:
+        await asyncio.wait_for(pmd.stop_streaming(measurement), timeout=5)
+    except Exception:  # noqa: BLE001 - teardown must never raise
+        pass
+
+
 # --------------------------------------------------------------------------- CSV sink
 
 
@@ -442,6 +450,7 @@ async def run(args: argparse.Namespace) -> int:
             settings = await pmd.available_settings("PPG")
         except PmdError as exc:
             print(f"Cannot read PPG settings: {error(exc)}")
+            await stop_quietly(pmd, "SDK")
             return 2
         rates = settings.get("SAMPLE_RATE", [])
         resolutions = settings.get("RESOLUTION", [])
@@ -452,6 +461,7 @@ async def run(args: argparse.Namespace) -> int:
                 f"{args.rate} Hz is not available. Check firmware (need >= 1.1.5, "
                 f"recommended >= 2.1.0) and SDK mode."
             )
+            await stop_quietly(pmd, "SDK")
             return 2
 
         acc_settings: dict[str, int] | None = None
@@ -546,13 +556,11 @@ async def run(args: argparse.Namespace) -> int:
         except PmdError as exc:
             print(f"Cannot start PPG: {error(exc)}")
             if acc_started:
-                try:
-                    await asyncio.wait_for(pmd.stop_streaming("ACC"), timeout=5)
-                except Exception:  # noqa: BLE001
-                    pass
+                await stop_quietly(pmd, "ACC")
             sink.close()
             if acc_sink is not None:
                 acc_sink.close()
+            await stop_quietly(pmd, "SDK")
             return 2
         print(f"PPG stream: {message}")
 
@@ -620,6 +628,9 @@ async def run(args: argparse.Namespace) -> int:
                     await asyncio.wait_for(pmd.stop_streaming("ACC"), timeout=5)
                 except Exception as exc:
                     print(f"Stop ACC stream: {error(exc)}")
+            # Leave SDK mode too: it keeps the sensor's extra sensors powered
+            # and its LED blinking. Ignore failures - the recording is done.
+            await stop_quietly(pmd, "SDK")
 
         sink.close()
         if acc_sink is not None:
