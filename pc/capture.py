@@ -120,8 +120,12 @@ class PacketSink:
             # The PMD frame timestamp belongs to its last sample. Spread the
             # earlier samples evenly across one sample interval.
             stamp = int(frame_ns - (count - 1 - index) * step)
+            # PMD frames occasionally carry a timestamp that overlaps the
+            # previous frame by a few microseconds. Nudge by a full
+            # microsecond, not 1 ns: the CSV only writes 6 fractional digits,
+            # so a 1 ns bump would print as an identical timestamp again.
             if stamp <= self._last_sample_ns:
-                stamp = self._last_sample_ns + 1
+                stamp = self._last_sample_ns + 1000
             self._last_sample_ns = stamp
             self.first_ns = stamp if self.first_ns is None else self.first_ns
             self.last_ns = stamp

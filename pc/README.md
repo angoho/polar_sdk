@@ -254,6 +254,8 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 | `acc` 一直是 0 rows | 先看啟動時的 `ACC settings` / `ACC stream` 訊息。若顯示 `SUCCESS` 但永遠 0 rows，通常是上一次連線中斷時感測器沒收到 `STOP ACC`，ACC 串流卡在裝置端——**把周邊關機再開機（或放上充電器一下）即可恢復**（2026-12-16 實測：重啟後立刻回到 53.3 Hz、0 gaps）；PPG 不受影響。程式已改為關窗/停止時一定先送 `STOP` 再斷線，避免再次發生 |
 | 實測 Hz 明顯低於 176 | 藍牙干擾（Wi-Fi 2.4G）；關 Wi-Fi 或靠近電腦；查 analyzer 的 `Gaps` |
 | analyzer 顯示 `Packet boundary ... FAIL` | 數值解碼錯誤（舊版 MSB-first bug）；更新程式後重新錄製 |
+| Excel 看到兩列 `device_time_utc` 相同 | 舊版對重疊訊框只加 1 ns，但 CSV 只寫到微秒，會印成同一時間；新版已改成 1 µs。數值本身沒錯 |
+| ACC 偶爾有大於 0.1 s 的空檔 | Windows BLE 短暫塞住造成 ACC 丟包；PPG 同一時段通常仍連續。可用 PPG 的 `device_time_utc` 對齊後再內插 |
 | 配對後 GATT 全部讀不到（`0x80000013` / 操作被取消） | Windows 的 GATT session 卡住；重開機，再執行 `pair_windows.py --unpair-first`，或 GUI 按「配對」重新建立 bonding |
 | 按「開始」沒反應 / 顯示未配對 | 先選該裝置按「配對」，狀態變成 `✓已配對` 才會啟用「開始」 |
 | 錄到一半斷掉 | 筆電睡眠；`powercfg /change standby-timeout-ac 0` 並插電 |
