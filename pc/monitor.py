@@ -462,6 +462,9 @@ class MonitorWindow(QMainWindow):
         self.record_check.setChecked(True)
         self.acc_check = QCheckBox("同時錄 ACC（加速度）")
         self.acc_check.setChecked(True)
+        self.dc_check = QCheckBox("PPG 去除 DC（放大微小波動）")
+        self.dc_check.setChecked(True)
+        self.dc_check.toggled.connect(self._update_ppg_label)
         self.window_spin = QSpinBox()
         self.window_spin.setRange(3, 60)
         self.window_spin.setValue(10)
@@ -475,6 +478,7 @@ class MonitorWindow(QMainWindow):
         form.addRow("波形視窗", self.window_spin)
         form.addRow("存檔", self.record_check)
         form.addRow("加速度", self.acc_check)
+        form.addRow("PPG 顯示", self.dc_check)
         layout.addLayout(form)
 
         buttons = QHBoxLayout()
@@ -489,9 +493,12 @@ class MonitorWindow(QMainWindow):
         layout.addLayout(buttons)
 
         pg.setConfigOptions(antialias=False, background="w", foreground="k")
+        self.ppg_dc_label = QLabel("PPG DC（原始均值）：--")
+        self.ppg_dc_label.setStyleSheet("color:#555;")
+        layout.addWidget(self.ppg_dc_label)
         self.plot = pg.PlotWidget()
         self.plot.addLegend(offset=(10, 10))
-        self.plot.setLabel("left", "PPG raw")
+        self._update_ppg_label(self.dc_check.isChecked())
         self.plot.setLabel("bottom", "秒（相對第一個樣本）")
         self.plot.showGrid(x=True, y=True, alpha=0.2)
         self.curves = []
@@ -568,6 +575,12 @@ class MonitorWindow(QMainWindow):
         self._tick_count = 0
         self._acc_warned = False
 
+    def _update_ppg_label(self, remove_dc: bool) -> None:
+        self.plot.setLabel(
+            "left",
+            "PPG AC（原始值 − 通道均值）" if remove_dc else "PPG raw",
+        )
+
     def _choose_out(self) -> None:
         global DEFAULT_OUT  # noqa: F824
         folder = QFileDialog.getExistingDirectory(self, "選擇存檔資料夾", str(DEFAULT_OUT))
@@ -631,9 +644,21 @@ class MonitorWindow(QMainWindow):
             window = self.window_spin.value()
             t_arr = np.asarray(self.t_data)
             mask = t_arr >= (t_arr[-1] - window) if len(t_arr) else None
+            remove_dc = self.dc_check.isChecked()
+            dc_text = []
             for index, curve in enumerate(self.curves):
                 values = np.asarray(self.ch_data[index])
-                curve.setData(t_arr[mask], values[mask])
+                if mask is None or not len(values):
+                    continue
+                visible = values[mask]
+                mean = float(np.mean(visible))
+                dc_text.append(f"{CHANNEL_MAP[index]}={mean:+.0f}")
+                curve.setData(
+                    t_arr[mask], visible - mean if remove_dc else visible
+                )
+            self.ppg_dc_label.setText(
+                "PPG DC（原始均值）：" + ("  ".join(dc_text) if dc_text else "--")
+            )
         acc_data = self.engine.drain_acc()
         if acc_data:
             for stamp, sample in acc_data:
