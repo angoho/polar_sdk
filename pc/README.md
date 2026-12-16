@@ -83,6 +83,14 @@ ACC |a| (mG)    : median 962.9  (靜止放桌上，接近 1 g；移動時可到 
 >
 > ACC 檔案比 PPG 長幾秒是正常的：ACC 先啟動、後停止，兩份檔案以同一個
 > 感測器時鐘標記，可直接對齊。
+>
+> 2026-12-16 另做了一次 20 秒「同時錄」驗證（感測器重啟後）：
+>
+> ```
+> PPG  3,580 rows  20.419 s  175.278 Hz  gaps 0  boundary x1.13 PASS
+> ACC  1,320 rows  24.730 s   53.336 Hz  gaps 0  |a| 中位數 975.4 mG
+> GUI selftest: rows=1,835 @175.29 Hz · acc_rows=467 @53.17 Hz
+> ```
 
 macOS / Linux 也支援（分別走 CoreBluetooth / BlueZ），指令一樣。
 
@@ -233,7 +241,7 @@ python tools\analyze_ppg_csv.py "pc\data\PPG_....csv"
 | 列出很多 unnamed 裝置 | 正常，周圍 BLE 攻擊/ beacon；工具會用 PMD service UUID 認 Polar |
 | `176 Hz is not available` | 韌體太舊（需 ≥ 1.1.5，建議 ≥ 2.1.0）或 SDK mode 沒開成功；用 Polar Flow 更新後重試 |
 | 有連線但 `rows=0` | 感測器沒戴 / 沒皮膚接觸；或 PMD 訊框格式不同，把 log 回報 |
-| `acc` 一直是 0 rows | 先看啟動時的 `ACC settings` / `ACC stream` 訊息。若顯示 `SUCCESS` 但永遠 0 rows，通常是上一次連線中斷時感測器沒收到 `STOP ACC`，ACC 串流卡在裝置端——把手環放上充電器一下（或長按按鈕關機再開）即可恢復；PPG 不受影響。程式已改為關窗/停止時一定先送 `STOP` 再斷線，避免再次發生 |
+| `acc` 一直是 0 rows | 先看啟動時的 `ACC settings` / `ACC stream` 訊息。若顯示 `SUCCESS` 但永遠 0 rows，通常是上一次連線中斷時感測器沒收到 `STOP ACC`，ACC 串流卡在裝置端——**把周邊關機再開機（或放上充電器一下）即可恢復**（2026-12-16 實測：重啟後立刻回到 53.3 Hz、0 gaps）；PPG 不受影響。程式已改為關窗/停止時一定先送 `STOP` 再斷線，避免再次發生 |
 | 實測 Hz 明顯低於 176 | 藍牙干擾（Wi-Fi 2.4G）；關 Wi-Fi 或靠近電腦；查 analyzer 的 `Gaps` |
 | analyzer 顯示 `Packet boundary ... FAIL` | 數值解碼錯誤（舊版 MSB-first bug）；更新程式後重新錄製 |
 | 配對後 GATT 全部讀不到（`0x80000013` / 操作被取消） | Windows 的 GATT session 卡住；重開機，再執行 `pair_windows.py --unpair-first` |
