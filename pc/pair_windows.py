@@ -46,6 +46,50 @@ def status_name(status: object) -> str:
     return f"STATUS_{value}"
 
 
+async def pairing_status(address: str) -> tuple[bool, str]:
+    """Return (is_paired, device_name) without changing the bond."""
+    try:
+        device = await BluetoothLEDevice.from_bluetooth_address_async(
+            parse_address(address)
+        )
+        if device is None:
+            return False, ""
+        return bool(device.device_information.pairing.is_paired), device.name or ""
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+async def ensure_paired(address: str) -> tuple[bool, str]:
+    """Pair with Windows if needed. Returns (ok, status message)."""
+    try:
+        device = await BluetoothLEDevice.from_bluetooth_address_async(
+            parse_address(address)
+        )
+        if device is None:
+            return False, "Windows 看不到此裝置，請確認已開機並靠近電腦"
+        pairing = device.device_information.pairing
+        if pairing.is_paired:
+            return True, "已配對"
+
+        custom = pairing.custom
+
+        def on_request(_sender: object, args: object) -> None:
+            args.accept()  # type: ignore[attr-defined] - Just-Works pairing
+
+        token = custom.add_pairing_requested(on_request)
+        try:
+            result = await custom.pair_async(
+                DevicePairingKinds.CONFIRM_ONLY,
+                DevicePairingProtectionLevel.ENCRYPTION_AND_AUTHENTICATION,
+            )
+        finally:
+            custom.remove_pairing_requested(token)
+        name = status_name(result.status)
+        return int(result.status) == int(DevicePairingResultStatus.PAIRED), name
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
 async def pair(address: str, unpair_first: bool = False) -> int:
     device = await BluetoothLEDevice.from_bluetooth_address_async(
         parse_address(address)

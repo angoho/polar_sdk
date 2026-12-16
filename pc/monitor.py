@@ -67,6 +67,18 @@ except ImportError:  # pragma: no cover
     from pmd import PmdClient
     from signal_quality import estimate_heart_rate
 
+if sys.platform == "win32":
+    try:
+        from .pair_windows import ensure_paired, pairing_status
+    except ImportError:  # pragma: no cover
+        from pair_windows import ensure_paired, pairing_status
+else:  # macOS / Linux need no Windows bond
+    async def pairing_status(_address: str) -> tuple[bool, str]:
+        return True, ""
+
+    async def ensure_paired(_address: str) -> tuple[bool, str]:
+        return True, "不需要配對"
+
 SCAN_SECONDS = 10.0
 RATES = (176, 135, 55, 44, 28)
 CHANNEL_COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#7f7f7f")
@@ -182,15 +194,46 @@ class Engine(QObject):
                         }
                     )
             devices.sort(key=lambda item: item["rssi"], reverse=True)
+            for item in devices:
+                paired, _ = await pairing_status(item["address"])
+                item["paired"] = paired
             self.devices = devices
             self.devicesFound.emit(devices)
-            self.stage.emit(f"掃描完成：{len(devices)} 個 Polar 裝置")
+            unpaired = sum(1 for item in devices if not item["paired"])
+            note = (
+                f"，其中 {unpaired} 個尚未配對（請先按「配對」）"
+                if unpaired
+                else "，皆已配對"
+            )
+            self.stage.emit(f"掃描完成：{len(devices)} 個 Polar 裝置{note}")
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(f"掃描失敗：{type(exc).__name__}: {exc}")
+
+    def pair(self, address: str) -> None:
+        self._submit(self._pair(address))
+
+    async def _pair(self, address: str) -> None:
+        self.stage.emit("正在與 Windows 配對…（可能需要十幾秒）")
+        ok, message = await ensure_paired(address)
+        if self.devices:
+            for item in self.devices:
+                if item["address"] == address:
+                    item["paired"] = ok
+        self.stage.emit(
+            f"配對{'成功' if ok else '失敗'}：{message}"
+        )
+        self.devicesFound.emit(self.devices or [])
 
     def connect_stream(
         self, address: str, rate: int, record: bool, acc: bool = True
     ) -> None:
+        if self.devices:
+            item = next(
+                (item for item in self.devices if item["address"] == address), None
+            )
+            if item is not None and not item.get("paired", True):
+                self.failed.emit("此裝置尚未與 Windows 配對，請先按「配對」")
+                return
         if self._task is not None and not self._task.done():
             self.failed.emit("已經在串流中")
             return
@@ -480,6 +523,9 @@ class MonitorWindow(QMainWindow):
         self.device_box.setMinimumWidth(200)
         self.scan_button = QPushButton("掃描")
         self.scan_button.setToolTip("重新掃描 Polar 裝置")
+        self.pair_button = QPushButton("配對")
+        self.pair_button.setToolTip("與 Windows 建立 bonding（PMD 功能需要）")
+        self.pair_button.setVisible(sys.platform == "win32")
         self.rate_box = QComboBox()
         for rate in RATES:
             self.rate_box.addItem(f"{rate} Hz", rate)
@@ -499,6 +545,7 @@ class MonitorWindow(QMainWindow):
         self.window_spin.setSuffix(" s")
 
         self.start_button = QPushButton("開始")
+        self.start_button.setEnabled(False)
         self.stop_button = QPushButton("停止")
         self.stop_button.setEnabled(False)
         self.export_button = QPushButton("存檔資料夾")
@@ -508,6 +555,7 @@ class MonitorWindow(QMainWindow):
         controls.addWidget(QLabel("裝置"))
         controls.addWidget(self.device_box, 2)
         controls.addWidget(self.scan_button)
+        controls.addWidget(self.pair_button)
         controls.addWidget(QLabel("取樣"))
         controls.addWidget(self.rate_box)
         controls.addWidget(QLabel("視窗"))
@@ -594,6 +642,8 @@ class MonitorWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self.scan_button.clicked.connect(engine.scan)
+        self.pair_button.clicked.connect(self._pair_clicked)
+        self.device_box.currentIndexChanged.connect(self._on_device_changed)
         self.start_button.clicked.connect(self._start)
         self.stop_button.clicked.connect(engine.stop_stream)
         self.export_button.clicked.connect(self._choose_out)
@@ -608,6 +658,8 @@ class MonitorWindow(QMainWindow):
         self._timer.start()
         self._tick_count = 0
         self._acc_warned = False
+        self._paired: dict[str, bool] = {}
+        self._streaming = False
 
     def _update_ppg_label(self, remove_dc: bool) -> None:
         self.plot.setLabel(
@@ -631,7 +683,11 @@ class MonitorWindow(QMainWindow):
             self._stage("請先掃描並選擇裝置")
             return
         address = self.device_box.itemData(index)
+        if not self._paired.get(address, True):
+            self._stage("⚠️ 此裝置尚未與 Windows 配對，請先按「配對」")
+            return
         rate = self.rate_box.currentData()
+        self._streaming = True
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
         self._acc_warned = False
@@ -645,23 +701,60 @@ class MonitorWindow(QMainWindow):
         )
 
     def _devices_found(self, devices: list) -> None:
+        self._paired = {
+            item["address"]: bool(item.get("paired", True)) for item in devices
+        }
         self.device_box.clear()
         for item in devices:
+            paired = self._paired[item["address"]]
+            mark = " ✓已配對" if paired else " ⚠未配對"
             self.device_box.addItem(
-                f"{item['name']}  ({item['rssi']} dBm)", item["address"]
+                f"{item['name']}  ({item['rssi']} dBm){mark}", item["address"]
             )
+        self.pair_button.setEnabled(bool(devices))
+        self._on_device_changed()
+
+    def _on_device_changed(self, *_args: object) -> None:
+        if self._streaming:
+            return
+        index = self.device_box.currentIndex()
+        if index < 0:
+            self.start_button.setEnabled(False)
+            return
+        address = self.device_box.itemData(index)
+        paired = self._paired.get(address, True)
+        self.start_button.setEnabled(paired)
+        if not paired:
+            self._stage("⚠️ 此裝置尚未與 Windows 配對，請按「配對」後再開始")
+
+    def _pair_clicked(self) -> None:
+        index = self.device_box.currentIndex()
+        if index < 0:
+            self._stage("請先掃描並選擇裝置")
+            return
+        self.pair_button.setEnabled(False)
+        self.start_button.setEnabled(False)
+        self._stage("正在與 Windows 配對…")
+        self.engine.pair(self.device_box.itemData(index))
 
     def _stage(self, text: str) -> None:
         self.info_label.setText(text)
 
     def _failed(self, text: str) -> None:
-        self.info_label.setText(f"❌ {text}")
-        self.start_button.setEnabled(True)
+        self._streaming = False
+        hint = ""
+        lowered = text.lower()
+        if any(word in lowered for word in ("auth", "insufficient", "bond", "gatt")):
+            hint = "（若為授權錯誤，請先按「配對」）"
+        self.info_label.setText(f"❌ {text}{hint}")
         self.stop_button.setEnabled(False)
+        self._on_device_changed()
 
     def _stopped(self) -> None:
-        self.start_button.setEnabled(True)
+        self._streaming = False
         self.stop_button.setEnabled(False)
+        self.pair_button.setEnabled(True)
+        self._on_device_changed()
         start, stop = self.engine.battery_start, self.engine.battery_stop
         if start is not None and stop is not None:
             delta = stop - start
