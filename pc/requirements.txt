@@ -1,6 +1,17 @@
 # Windows/macOS/Linux BLE stack (WinRT on Windows, CoreBluetooth on macOS, BlueZ on Linux)
 bleak>=0.22
 
+# Windows-only WinRT bindings (BLE GATT, pairing, radio control)
+winrt-runtime>=4.0 ; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth>=4.0 ; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth.Advertisement>=4.0 ; sys_platform == "win32"
+winrt-Windows.Devices.Bluetooth.GenericAttributeProfile>=4.0 ; sys_platform == "win32"
+winrt-Windows.Devices.Enumeration>=4.0 ; sys_platform == "win32"
+winrt-Windows.Devices.Radios>=4.0 ; sys_platform == "win32"
+winrt-Windows.Foundation>=4.0 ; sys_platform == "win32"
+winrt-Windows.Foundation.Collections>=4.0 ; sys_platform == "win32"
+winrt-Windows.Storage.Streams>=4.0 ; sys_platform == "win32"
+
 # Live monitor GUI (pc/monitor.py)
 PySide6>=6.6
 pyqtgraph>=0.13
