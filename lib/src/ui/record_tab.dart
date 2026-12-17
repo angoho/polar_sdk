@@ -405,10 +405,10 @@ class _RecordCard extends StatelessWidget {
                       ],
                     ),
                   ),
-                  IconButton(
-                    tooltip: '分享 / 匯出',
+                  OutlinedButton.icon(
                     onPressed: () => shareSummary(summary),
-                    icon: const Icon(Icons.ios_share),
+                    icon: const Icon(Icons.download),
+                    label: const Text('下載 / 分享'),
                   ),
                 ],
               ),

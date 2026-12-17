@@ -23,21 +23,37 @@ Future<void> shareRecording(RecordingFile recording) async {
   );
 }
 
-/// Same as [shareRecording] but for a freshly finished session.
+/// Same as [shareRecording] but for a freshly finished session. When ACC was
+/// recorded alongside, the whole set is shared: PPG CSV + meta, ACC CSV +
+/// meta - one tap exports everything.
 Future<void> shareSummary(RecordingSummary summary) async {
   final files = <XFile>[XFile(summary.file.path, mimeType: 'text/csv')];
-  if (Platform.isAndroid || Platform.isIOS) {
-    final meta = File(
-      summary.file.path.replaceFirst(RegExp(r'\.csv$'), '.meta.json'),
-    );
-    if (await meta.exists()) {
+  void addSidecar(String csvPath) {
+    final meta = File(csvPath.replaceFirst(RegExp(r'\.csv$'), '.meta.json'));
+    if (meta.existsSync()) {
       files.add(XFile(meta.path, mimeType: 'application/json'));
     }
   }
+
+  if (Platform.isAndroid || Platform.isIOS) {
+    addSidecar(summary.file.path);
+    final accName = summary.accFileName;
+    if (accName != null) {
+      final acc = File(
+        '${summary.file.parent}${Platform.pathSeparator}$accName',
+      );
+      if (await acc.exists()) {
+        files.add(XFile(acc.path, mimeType: 'text/csv'));
+        addSidecar(acc.path);
+      }
+    }
+  }
+  final accInfo = summary.accRows == null ? '' : ' + ACC';
   await SharePlus.instance.share(
     ShareParams(
       files: files,
       subject: summary.name,
+      text: 'Polar Verity Sense PPG$accInfo recording: ${summary.description}',
       sharePositionOrigin: _shareOrigin(),
     ),
   );
