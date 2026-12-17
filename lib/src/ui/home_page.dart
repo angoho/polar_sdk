@@ -79,6 +79,7 @@ class _HomePageState extends State<HomePage>
                     ],
                   ),
                 ),
+              _LinkBadge(controller: controller),
             ],
             bottom: TabBar(
               controller: _tabs,
@@ -99,6 +100,51 @@ class _HomePageState extends State<HomePage>
           ),
         );
       },
+    );
+  }
+}
+
+/// Compact link-status lamp in the app bar: green = connected, orange =
+/// connecting/scanning, red = dropped, grey = never connected / disconnected
+/// on purpose. No sensor data is shown - just the link state.
+class _LinkBadge extends StatelessWidget {
+  const _LinkBadge({required this.controller});
+
+  final PpgController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final (color, label) = switch (controller) {
+      PpgController(:final link, :final device) when link == LinkState.connected => (
+          Colors.green.shade600,
+          '連線中',
+        ),
+      PpgController(:final link) when link == LinkState.connecting => (
+          Colors.orange.shade700,
+          '連線中…',
+        ),
+      PpgController(:final link) when link == LinkState.scanning => (
+          Colors.orange.shade700,
+          '掃描中…',
+        ),
+      PpgController(:final unexpectedDisconnected) when unexpectedDisconnected =>
+        (theme.colorScheme.error, '已斷線'),
+      PpgController(:final device) when device != null => (
+          theme.colorScheme.error,
+          '已斷線',
+        ),
+      _ => (theme.colorScheme.outline, '未連線'),
+    };
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+      child: Row(
+        children: [
+          Icon(Icons.circle, size: 10, color: color),
+          const SizedBox(width: 4),
+          Text(label, style: theme.textTheme.labelMedium),
+        ],
+      ),
     );
   }
 }

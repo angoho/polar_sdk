@@ -8,6 +8,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import 'models.dart';
 import 'recorder.dart';
+import 'alerts.dart';
 
 enum LinkState { idle, scanning, connecting, connected }
 
@@ -72,6 +73,10 @@ class PpgController extends ChangeNotifier {
   int _channels = 4;
   PolarSensorSetting? _availableSetting;
   String? _ppgType;
+
+  /// Set when the link dropped unexpectedly; cleared once the connection is
+  /// back (and a "reconnected" alert is raised) or the user disconnects.
+  bool _unexpectedDisconnect = false;
 
   // ACC (accelerometer) recording, streamed alongside PPG and written to a
   // separate `ACC_*_52Hz.csv` with the same schema as the PC tool.
@@ -138,6 +143,9 @@ class PpgController extends ChangeNotifier {
   bool get connected => _link == LinkState.connected;
   bool get sdkModeEnabled => _sdkModeEnabled;
   String? get sdkModeHint => _sdkModeHint;
+
+  /// True after an unexpected link drop until the connection is back.
+  bool get unexpectedDisconnected => _unexpectedDisconnect;
 
   Set<int> get availableRates => Set.unmodifiable(_availableRates);
   int? get selectedRate => _selectedRate;
@@ -340,6 +348,12 @@ class PpgController extends ChangeNotifier {
 
       _link = LinkState.connected;
       _log('連線完成：${device.name.isEmpty ? id : device.name}');
+      if (_unexpectedDisconnect) {
+        _unexpectedDisconnect = false;
+        final name = device.name.isEmpty ? id : device.name;
+        unawaited(LinkAlerts.reconnected(name));
+        _log('已重新連線（剛才意外斷線）');
+      }
     } on Object catch (error) {
       _error = '連線失敗：${describeError(error)}';
       _log(_error!);
@@ -385,6 +399,7 @@ class PpgController extends ChangeNotifier {
     await stopKeepAlive();
     final id = _identifier;
     _manualDisconnect = true;
+    _unexpectedDisconnect = false;
     _link = LinkState.idle;
     _sdkModeEnabled = false;
     _availableRates = <int>{};
@@ -1038,6 +1053,12 @@ class PpgController extends ChangeNotifier {
       return;
     }
     _log('裝置已斷線');
+    final wasRecording = _recording;
+    _unexpectedDisconnect = true;
+    final name = _device == null || _device!.name.isEmpty
+        ? event.info.deviceId
+        : _device!.name;
+    unawaited(LinkAlerts.disconnected(name, recording: wasRecording));
     if (_recording) {
       unawaited(stopRecording());
     }
