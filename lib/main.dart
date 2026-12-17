@@ -22,9 +22,11 @@ class PolarPpgApp extends StatefulWidget {
 
 class _PolarPpgAppState extends State<PolarPpgApp>
     with WidgetsBindingObserver {
-  late final PpgController _controller = PpgController();
   late final RecordingForegroundService _foreground =
       RecordingForegroundService();
+  // The controller and the scheduler share one foreground service: manual
+  // recordings run under it too, so they survive the app being backgrounded.
+  late final PpgController _controller = PpgController(foreground: _foreground);
   late final ScheduleController _schedule = ScheduleController(
     controller: _controller,
     foreground: _foreground,

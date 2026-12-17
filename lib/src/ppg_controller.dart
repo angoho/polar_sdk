@@ -9,12 +9,14 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'models.dart';
 import 'recorder.dart';
 import 'alerts.dart';
+import 'foreground.dart';
 
 enum LinkState { idle, scanning, connecting, connected }
 
 /// Owns the BLE connection, the PPG stream and the CSV recorder.
 class PpgController extends ChangeNotifier {
-  PpgController() {
+  PpgController({RecordingForegroundService? foreground})
+    : _foreground = foreground ?? RecordingForegroundService() {
     _subs.add(polar.deviceDisconnected.listen(_onDeviceDisconnected));
     _subs.add(
       polar.disInformation.listen((event) {
@@ -46,6 +48,14 @@ class PpgController extends ChangeNotifier {
   static const int preferredRate = 176;
 
   final Polar polar = Polar();
+
+  /// Shared with the scheduler: one foreground service for the whole app.
+  final RecordingForegroundService _foreground;
+
+  /// Set when this controller started the foreground service for a manual
+  /// recording, so [stopRecording] knows to stop it (the scheduler manages
+  /// the service itself for scheduled recordings).
+  bool _serviceForManual = false;
 
   final List<StreamSubscription<Object?>> _subs = [];
   StreamSubscription<PolarDeviceInfo>? _scanSub;
@@ -785,6 +795,33 @@ class PpgController extends ChangeNotifier {
     _firstSampleTime = null;
     _lastSampleTime = null;
     _signal.clear();
+
+    // Android: run manual recordings under the same foreground service the
+    // schedule uses, so streaming and CSV writing survive the app being
+    // backgrounded or the screen turning off (connectedDevice type + partial
+    // wake lock). A failing service never blocks the recording itself.
+    if (!scheduled && Platform.isAndroid) {
+      try {
+        if (await _foreground.ensureNotificationPermission()) {
+          final serviceError = await _foreground.start(
+            '176Hz PPG 錄製中',
+            'PPG $rate Hz 正在寫入 CSV（可離開 App 或關閉螢幕）',
+          );
+          if (serviceError == null) {
+            _serviceForManual = true;
+          } else {
+            _log('前景服務：$serviceError（錄製繼續，但背景可能被系統凍結）');
+          }
+        } else {
+          _log('未授權通知，未啟動前景服務（錄製繼續，但背景可能被系統凍結）');
+        }
+        if (!await _foreground.ignoringBatteryOptimizations) {
+          _log('建議在「排程」頁關閉電池最佳化，避免長時間背景錄製被系統凍結');
+        }
+      } on Object catch (error) {
+        _log('前景服務啟動失敗：${describeError(error)}');
+      }
+    }
     _notify();
 
     // Start ACC first, then PPG, matching the PC tool. A failing ACC stream
@@ -1009,6 +1046,15 @@ class PpgController extends ChangeNotifier {
     }
 
     await _disableWakelock();
+
+    // Stop the foreground service only when this controller started it for a
+    // manual recording; scheduled recordings are managed by the scheduler.
+    if (_serviceForManual) {
+      _serviceForManual = false;
+      if (Platform.isAndroid) {
+        await _foreground.stop();
+      }
+    }
 
     _notify();
     return result;
