@@ -78,6 +78,15 @@ class PpgController extends ChangeNotifier {
   /// back (and a "reconnected" alert is raised) or the user disconnects.
   bool _unexpectedDisconnect = false;
 
+  /// Out-of-range watchdog (same rule as the PC GUI): while recording, no
+  /// PPG/ACC frame for this long means the sensor left the radio range.
+  static const Duration linkLossTimeout = Duration(seconds: 4);
+  DateTime? _lastStreamDataAt;
+
+  /// Set when a stage ended because the link was lost mid-recording; shown as
+  /// a prominent banner until the user scans, reconnects or starts again.
+  String? _stageEndedMessage;
+
   // ACC (accelerometer) recording, streamed alongside PPG and written to a
   // separate `ACC_*_52Hz.csv` with the same schema as the PC tool.
   static const int preferredAccRate = 52;
@@ -146,6 +155,10 @@ class PpgController extends ChangeNotifier {
 
   /// True after an unexpected link drop until the connection is back.
   bool get unexpectedDisconnected => _unexpectedDisconnect;
+
+  /// Non-null after a stage ended on link loss (out of range); the UI shows
+  /// it as a banner telling the user to re-scan, pair and start again.
+  String? get stageEndedMessage => _stageEndedMessage;
 
   Set<int> get availableRates => Set.unmodifiable(_availableRates);
   int? get selectedRate => _selectedRate;
@@ -250,6 +263,7 @@ class PpgController extends ChangeNotifier {
     }
     _error = null;
     _devices.clear();
+    _stageEndedMessage = null;
     _link = LinkState.scanning;
     _notify();
 
@@ -313,6 +327,7 @@ class PpgController extends ChangeNotifier {
 
     _error = null;
     _lastSummary = null;
+    _stageEndedMessage = null;
     _manualDisconnect = false;
     _device = device;
     _firmware = null;
@@ -727,6 +742,7 @@ class PpgController extends ChangeNotifier {
 
     _error = null;
     _lastSummary = null;
+    _stageEndedMessage = null;
     // A PPG stream is single-use: the 28 Hz heartbeat must be stopped before
     // the 176 Hz recording stream can start.
     await stopKeepAlive();
@@ -765,6 +781,7 @@ class PpgController extends ChangeNotifier {
     _recording = true;
     _sampleCount = 0;
     _recordingStartedAt = DateTime.now();
+    _lastStreamDataAt = _recordingStartedAt;
     _firstSampleTime = null;
     _lastSampleTime = null;
     _signal.clear();
@@ -801,9 +818,25 @@ class PpgController extends ChangeNotifier {
     }
 
     _tickTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
-      if (_recording) {
-        _notify();
+      if (!_recording) {
+        return;
       }
+      // Out-of-range watchdog, mirroring the PC GUI: a live recording that
+      // receives no PPG/ACC frame at all for 4 s has left the radio range
+      // (or the link died without a disconnect event). End the stage here so
+      // the files are closed with what they already contain.
+      final lastData = _lastStreamDataAt;
+      if (lastData != null &&
+          DateTime.now().difference(lastData) > linkLossTimeout) {
+        unawaited(
+          _endStageOnLinkLoss(
+            '超過 ${linkLossTimeout.inSeconds} 秒收不到任何資料，'
+            '判定已超出收訊範圍',
+          ),
+        );
+        return;
+      }
+      _notify();
     });
 
     _log('開始錄製 $rate Hz（檔案 ${recorder.fileName}）');
@@ -871,6 +904,7 @@ class PpgController extends ChangeNotifier {
     if (recorder == null || data.samples.isEmpty) {
       return;
     }
+    _lastStreamDataAt = DateTime.now();
     recorder.addSamples(data.samples);
     _accRows += data.samples.length;
     _accFirstSampleTime ??= data.samples.first.timeStamp;
@@ -909,6 +943,7 @@ class PpgController extends ChangeNotifier {
     if (!_recording || data.samples.isEmpty) {
       return;
     }
+    _lastStreamDataAt = DateTime.now();
     _ppgType = data.type.name;
     _recorder?.addSamples(data.samples);
 
@@ -1052,15 +1087,31 @@ class PpgController extends ChangeNotifier {
     if (event.info.deviceId != _identifier || _manualDisconnect) {
       return;
     }
-    _log('裝置已斷線');
+    unawaited(
+      _endStageOnLinkLoss(
+        _recording ? '錄製中藍牙連線中斷（超出收訊範圍？）' : '藍牙連線中斷',
+      ),
+    );
+  }
+
+  /// Ends the current stage because the sensor left the radio range (BLE
+  /// disconnect event, or the no-data watchdog fired). Stops the recording so
+  /// the files are closed with whatever they already contain, tears the link
+  /// state down, raises the system alert and sets the "stage ended" banner.
+  Future<void> _endStageOnLinkLoss(String reason) async {
+    _log(reason);
     final wasRecording = _recording;
     _unexpectedDisconnect = true;
-    final name = _device == null || _device!.name.isEmpty
-        ? event.info.deviceId
-        : _device!.name;
+    _stageEndedMessage =
+        '⚠️ 上一階段已結束（$reason）。\n'
+        '檔案已存檔。請重新掃描、配對後，再按「開始」。';
+    final device = _device;
+    final name = device == null || device.name.isEmpty
+        ? (_identifier ?? 'Polar 感測器')
+        : device.name;
     unawaited(LinkAlerts.disconnected(name, recording: wasRecording));
-    if (_recording) {
-      unawaited(stopRecording());
+    if (wasRecording) {
+      await stopRecording();
     }
     if (_keepAliveSub != null) {
       unawaited(stopKeepAlive());
@@ -1069,7 +1120,7 @@ class PpgController extends ChangeNotifier {
     _sdkModeEnabled = false;
     _availableRates = <int>{};
     _selectedRate = null;
-    _error ??= '與裝置的連線已中斷，請按「重新連線」。';
+    _error ??= '與裝置的連線已中斷（$reason）。';
     _notify();
   }
 

@@ -16,9 +16,19 @@ class RecordTab extends StatelessWidget {
       listenable: controller,
       builder: (context, _) {
         final error = controller.error;
+        final stageEnded = controller.stageEndedMessage;
         return ListView(
           padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
           children: [
+            // Out-of-range banner (mirrors the PC GUI): the previous stage
+            // ended because the sensor left the radio range; the recorded
+            // files are saved and the user should scan, pair and start again.
+            if (stageEnded != null)
+              HintBox(
+                stageEnded,
+                icon: Icons.sensors_off,
+                color: Theme.of(context).colorScheme.error,
+              ),
             if (error != null)
               HintBox(
                 error,
