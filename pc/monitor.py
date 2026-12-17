@@ -80,6 +80,11 @@ else:  # macOS / Linux need no Windows bond
         return True, "不需要配對"
 
 SCAN_SECONDS = 10.0
+# Streaming is considered dead when no PPG/ACC frame arrives for this long
+# (or the BLE client reports it is disconnected): the user has left the
+# sensor's radio range. PPG alone arrives ~3.6 packets/s, so 4 s of silence
+# is far beyond any normal BLE hiccup.
+LINK_LOSS_SECONDS = 4.0
 RATES = (176, 135, 55, 44, 28)
 CHANNEL_COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#7f7f7f")
 ACC_COLORS = ("#ff7f0e", "#9467bd", "#8c564b")
@@ -132,6 +137,9 @@ class Engine(QObject):
         self.devices: list[dict] | None = None
         self.battery_start: int | None = None
         self.battery_stop: int | None = None
+        # Watchdog state for "user walked out of radio range".
+        self._last_data_mono = 0.0
+        self.link_lost = False
 
     # -- thread plumbing -----------------------------------------------------
 
@@ -260,6 +268,7 @@ class Engine(QObject):
         self.acc_state = "off"
         self.battery_start = None
         self.battery_stop = None
+        self.link_lost = False
         with self.lock:
             self.samples.clear()
             self.acc_samples.clear()
@@ -334,8 +343,26 @@ class Engine(QObject):
             self.stage.emit(stage_text)
 
             self._stop = asyncio.Event()
+            self._last_data_mono = time.monotonic()
             while not self._stop.is_set():
                 await asyncio.sleep(0.5)
+                # Out-of-range handling: bleak reports the dropped link, or no
+                # frame at all arrives within the watchdog window. Either way
+                # end the stage here - the sink keeps whatever it already has
+                # and is closed in _teardown below.
+                if self._client is not None and not getattr(
+                    self._client, "is_connected", True
+                ):
+                    self.link_lost = True
+                    self.stage.emit("偵測到與感測器的連線中斷（超出收訊範圍？）")
+                    break
+                if time.monotonic() - self._last_data_mono > LINK_LOSS_SECONDS:
+                    self.link_lost = True
+                    self.stage.emit(
+                        f"超過 {LINK_LOSS_SECONDS:.0f} 秒收不到任何資料，"
+                        "判定已超出收訊範圍"
+                    )
+                    break
         except asyncio.CancelledError:
             pass
         except Exception as exc:  # noqa: BLE001
@@ -356,8 +383,10 @@ class Engine(QObject):
             self._pmd = None
         if self._client is not None:
             # Read the battery again before disconnecting, so the drop during
-            # this session can be shown when the user presses Stop.
-            self.battery_stop = await self._battery(self._client)
+            # this session can be shown when the user presses Stop. A lost
+            # link would only burn the 5 s timeout, so skip it there.
+            if getattr(self._client, "is_connected", False):
+                self.battery_stop = await self._battery(self._client)
             try:
                 await self._client.disconnect()
             except Exception:  # noqa: BLE001
@@ -413,6 +442,7 @@ class Engine(QObject):
             self.rows += count
             self.packets += 1
             sink = self.sink
+        self._last_data_mono = time.monotonic()
         if sink is not None:
             sink.add(samples, frame_ns, received)
 
@@ -437,6 +467,7 @@ class Engine(QObject):
             self.acc_rows += count
             self.acc_packets += 1
             sink = self.acc_sink
+        self._last_data_mono = time.monotonic()
         if sink is not None:
             sink.add(samples, frame_ns, received)
 
@@ -568,6 +599,18 @@ class MonitorWindow(QMainWindow):
         controls.addWidget(self.export_button)
         layout.addLayout(controls)
 
+        # Prominent out-of-range banner: shown when the link drops mid-stage,
+        # hidden again as soon as the user scans or starts a new stage.
+        self.banner = QLabel("")
+        self.banner.setStyleSheet(
+            "color:#b30000; font-weight:bold; font-size:14px;"
+            "background:#ffecec; border:1px solid #b30000; border-radius:4px;"
+            "padding:6px;"
+        )
+        self.banner.setWordWrap(True)
+        self.banner.setVisible(False)
+        layout.addWidget(self.banner)
+
         pg.setConfigOptions(antialias=False, background="w", foreground="k")
         self.ppg_dc_label = QLabel("PPG DC（原始均值）：--")
         self.ppg_dc_label.setStyleSheet("color:#555;")
@@ -678,6 +721,7 @@ class MonitorWindow(QMainWindow):
             self.info_label.setText(f"存檔資料夾：{folder}")
 
     def _start(self) -> None:
+        self.banner.setVisible(False)
         index = self.device_box.currentIndex()
         if index < 0:
             self._stage("請先掃描並選擇裝置")
@@ -701,6 +745,7 @@ class MonitorWindow(QMainWindow):
         )
 
     def _devices_found(self, devices: list) -> None:
+        self.banner.setVisible(False)
         self._paired = {
             item["address"]: bool(item.get("paired", True)) for item in devices
         }
@@ -755,6 +800,12 @@ class MonitorWindow(QMainWindow):
         self.stop_button.setEnabled(False)
         self.pair_button.setEnabled(True)
         self._on_device_changed()
+        if self.engine.link_lost:
+            self.banner.setText(
+                "⚠️ 與感測器失去連線（超出收訊範圍？）— 上一階段已結束，"
+                "檔案已存檔。\n請重新掃描、配對後，再按「開始」。"
+            )
+            self.banner.setVisible(True)
         start, stop = self.engine.battery_start, self.engine.battery_stop
         if start is not None and stop is not None:
             delta = stop - start
