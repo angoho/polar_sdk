@@ -35,6 +35,12 @@ jobs:
       - name: Tests
         run: flutter test
 
+      # device_info_plus (pulled in by the polar plugin) compiles against the
+      # iOS 26.2 SDK (NSProcessInfo.isiOSAppOnVision); the runner defaults to
+      # Xcode 16.4, so select the installed 26.2 explicitly.
+      - name: Select Xcode 26.2
+        run: sudo xcode-select -s /Applications/Xcode_26.2.app
+
       # No signing certificate needed; this only proves the iOS code compiles.
       - name: Build iOS (release, no codesign)
         run: flutter build ios --release --no-codesign
