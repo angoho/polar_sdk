@@ -1,7 +1,8 @@
 # Polar Verity Sense · 176 Hz PPG 錄製器
 
 用一支手機（Android 或 iOS）向 **Polar Verity Sense** 要求 **176 Hz、4 通道、22-bit** 的
-PPG 原始訊號，並即時寫成 **CSV** 存在手機裡。
+PPG 原始訊號，並即時寫成 **CSV** 存在手機裡；可同時串流錄製 **52 Hz 三軸 ACC**
+（另存 `ACC_*_52Hz.csv`，欄位與 PC 版完全相同）。
 
 一套 Flutter 程式碼同時支援 Android 與 iOS，BLE 部分使用 Polar 官方的
 [Polar BLE SDK](https://github.com/polarofficial/polar-ble-sdk)（透過 Flutter 外掛
@@ -215,8 +216,9 @@ APK 傳上去。要在真機安裝仍需簽章（Xcode 用個人 Apple ID，或�
    * 讀取 PPG 可用取樣率。
 4. 在「取樣設定」確認 **176 Hz** 反白被選取。
    * 若沒有 176 Hz，卡片會顯示目前可用值（通常是 55/135）與原因提示。
+   * 「同時錄製 ACC」預設開啟：52 Hz 三軸，另存 `ACC_*.csv`；不需要可關閉。
 5. 按「開始錄製 176 Hz」。
-   * 上方會出現 REC、即時波形、樣本數與**實測 Hz**。
+   * 上方會出現 REC、即時波形、樣本數（PPG 與 ACC 分開計）、實測 Hz。
    * 實測 Hz 應該在 **176 ± 2** 左右。
 6. 按「停止並儲存 CSV」。
 7. 到「檔案」分頁 → 點檔案即可開啟分享面板（存到雲端、寄 Email、AirDrop、傳到電腦）。
@@ -258,6 +260,7 @@ APK 傳上去。要在真機安裝仍需簽章（Xcode 用個人 Apple ID，或�
 * 想提前結束，按「停止並結束排程」；目前段落的檔案會先被正確關閉。
 
 輸出：每段一支 `PPG_<sessionId>_<rate>Hz_segNN.csv` + 同名 `*.meta.json`，
+收取段另存配對的 `ACC_<sessionId>_52Hz_segNN.csv`（開啟 ACC 時），
 以及 `session_<sessionId>.index.json`（記錄每段的起訖時間、樣本數、實測 Hz、
 電量、心跳狀態與成功/失敗）。失敗的段落會記在索引裡，**不會補錄**。
 
@@ -284,6 +287,23 @@ APK 傳上去。要在真機安裝仍需簽章（Xcode 用個人 Apple ID，或�
 * `phone_time_utc`：手機收到該 BLE 封包的時刻（同一個封包內的樣本相同）。
 * `status`：Polar 提供的有效位元，`1` 代表有效；多個值以 `|` 分隔，沒有提供時留空。
 * 176 Hz × 4 通道 ≈ 每秒 704 個數值，CSV 約 **10–12 KB/s**，10 分鐘約 6–7 MB。
+
+#### ACC CSV（開啟「同時錄製 ACC」時）
+
+檔名與 PPG 檔成對，只把 `PPG_` 前綴換成 `ACC_`、取樣率後綴換成實際 ACC 速率：
+
+```
+ACC_20261217_143502_123_PolarSense_52Hz.csv
+seq,device_time_utc,phone_time_utc,acc_x,acc_y,acc_z
+1,2026-11-17T06:12:03.482914Z,2026-11-17T06:12:03.486120Z,941,-163,-112
+```
+
+* 三軸單位 **mG**（含重力），設定 52 Hz / 16-bit / ±8 G；與 PC 版 `ACC_*_52Hz.csv` 同格式。
+* `device_time_utc` 同樣來自感測器時鐘，可與 PPG CSV 直接對齊（同一顆感測器時鐘）。
+* ACC 有自己的 `.meta.json`（`data_type: acc`）；PPG 的 meta 內也有 `acc` 區塊記錄
+  配對檔名、列數與實測速率。
+* 排程錄製時 ACC 只在 176 Hz 收取段錄製；休息段不開任何串流（Android）。
+* 若裝置未回報 ACC 設定，會自動只錄 PPG，並在事件記錄說明。
 
 ### 5.2 `*.meta.json`
 
@@ -372,5 +392,7 @@ Result: device rate 176.002 Hz (172.5..179.5 Hz expected) -> PASS
 * **iOS 心跳多耗感測器電**：24 h 排程中休息段也有 28 Hz 串流（只是不寫檔）。
   若感測器先沒電，後續段落只會記錄失敗，不會補錄。
 * 未包含裝置端離線錄影（最高 55 Hz），因為需求是 176 Hz。
+* **ACC 會增加感測器耗電**：52 Hz 三軸的功耗低於 176 Hz PPG，但 24 小時排程中
+  12 小時收取段會多開一路 ACC 串流。不需要時在「取樣設定」關閉「同時錄製 ACC」。
 * SDK mode 下 HR / PPI 不可用；若要同時收心率，需要另外在非 SDK mode 錄製（僅 55 Hz）。
 * 本工具是研究/測試用途，Polar Verity Sense 不是醫療器材，資料不可作為診斷依據。

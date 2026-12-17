@@ -409,6 +409,8 @@ class ScheduleController extends ChangeNotifier {
       status: rows > 0 ? 'ok' : 'failed',
       fileName: summary?.file.uri.pathSegments.last,
       measuredHz: summary?.effectiveRateHz,
+      accRows: summary?.accRows,
+      accRateHz: summary?.accRateHz,
       error: rows > 0 ? null : (controller.error ?? 'no samples'),
     );
     _log('第 $_segment 段結束：$rows samples');
@@ -457,6 +459,8 @@ class ScheduleController extends ChangeNotifier {
     int? keepAliveHz,
     int? keepAliveSamples,
     String? error,
+    int? accRows,
+    double? accRateHz,
   }) async {
     final entry = <String, dynamic>{
       'n': _segment,
@@ -471,6 +475,8 @@ class ScheduleController extends ChangeNotifier {
       'battery_pct': controller.batteryLevel,
       'keep_alive_hz': keepAliveHz,
       'keep_alive_samples': keepAliveSamples,
+      'acc_rows': accRows,
+      'acc_rate_hz': accRateHz,
       'error': ?error,
     };
     await _index?.appendSegment(entry);

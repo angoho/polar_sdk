@@ -73,7 +73,18 @@ class PpgController extends ChangeNotifier {
   PolarSensorSetting? _availableSetting;
   String? _ppgType;
 
+  // ACC (accelerometer) recording, streamed alongside PPG and written to a
+  // separate `ACC_*_52Hz.csv` with the same schema as the PC tool.
+  static const int preferredAccRate = 52;
+  bool _recordAcc = true;
+  int? _accRate;
+  int _accRangeG = 8;
   CsvRecorder? _recorder;
+  AccRecorder? _accRecorder;
+  StreamSubscription<PolarAccData>? _accSub;
+  int _accRows = 0;
+  DateTime? _accFirstSampleTime;
+  DateTime? _accLastSampleTime;
   bool _recording = false;
   bool _scheduleRunning = false;
   bool _sessionKeepAwake = false;
@@ -132,6 +143,40 @@ class PpgController extends ChangeNotifier {
   int? get selectedRate => _selectedRate;
   int get channels => _channels;
   String? get ppgType => _ppgType;
+
+  /// ACC settings reported by the device, or null when unavailable.
+  int? get accRateHz => _accRate;
+  int get accRangeG => _accRangeG;
+
+  /// Whether a recorded session should also stream ACC. Ignored when the
+  /// device reports no ACC settings.
+  bool get recordAcc => _recordAcc;
+  set recordAcc(bool value) {
+    if (_recordAcc == value) {
+      return;
+    }
+    _recordAcc = value;
+    _notify();
+  }
+
+  /// Live ACC status line for the device card, e.g. `52 Hz · ±8 G`.
+  String? get accInfo =>
+      _accRate == null ? null : '$_accRate Hz · ±$_accRangeG G';
+
+  int get accSampleCount => _accRows;
+
+  double? get accMeasuredRateHz {
+    final first = _accFirstSampleTime;
+    final last = _accLastSampleTime;
+    if (first == null || last == null || _accRows < 2) {
+      return null;
+    }
+    final micros = last.difference(first).inMicroseconds;
+    if (micros <= 0) {
+      return null;
+    }
+    return (_accRows - 1) * 1e6 / micros;
+  }
 
   bool get recording => _recording;
   bool get scheduleRunning => _scheduleRunning;
@@ -291,6 +336,7 @@ class PpgController extends ChangeNotifier {
 
       await _ensureSdkMode(id);
       await _loadPpgSettings(id);
+      await _loadAccSettings(id);
 
       _link = LinkState.connected;
       _log('連線完成：${device.name.isEmpty ? id : device.name}');
@@ -472,6 +518,7 @@ class PpgController extends ChangeNotifier {
       return;
     }
     await _loadPpgSettings(id);
+    await _loadAccSettings(id);
     _notify();
   }
 
@@ -500,6 +547,55 @@ class PpgController extends ChangeNotifier {
     selection[PolarSettingType.sampleRate] = rate;
     selection.putIfAbsent(PolarSettingType.resolution, () => 22);
     return PolarSensorSetting(selection);
+  }
+
+  // --------------------------------------------------------- ACC settings
+
+  /// Reads the ACC stream settings. Mirrors the PC tool: 52 Hz / 16 bit /
+  /// 8 G when the sensor offers them, best available otherwise. ACC failure is
+  /// never fatal - the app falls back to PPG-only recording.
+  Future<void> _loadAccSettings(String id) async {
+    _accRate = null;
+    try {
+      final setting = await polar.requestStreamSettings(
+        id,
+        PolarDataType.acc,
+      );
+      final rates =
+          (setting.settings[PolarSettingType.sampleRate] ?? const <int>[])
+              .toList()
+            ..sort();
+      final ranges = setting.settings[PolarSettingType.range] ?? const <int>[];
+      if (rates.isEmpty) {
+        _log('裝置未回報 ACC 取樣率，將只錄 PPG');
+        return;
+      }
+      _accRate = rates.contains(preferredAccRate)
+          ? preferredAccRate
+          : rates.last;
+      _accRangeG = ranges.contains(8)
+          ? 8
+          : (ranges.isNotEmpty ? ranges.last : 8);
+      _log(
+        'ACC 可用：${rates.join(', ')} Hz（已選 $_accRate Hz、'
+        '±$_accRangeG G）',
+      );
+    } on Object catch (error) {
+      _accRate = null;
+      _log('讀取 ACC 設定失敗（將只錄 PPG）：${describeError(error)}');
+    }
+  }
+
+  PolarSensorSetting? _buildAccSetting() {
+    final rate = _accRate;
+    if (rate == null) {
+      return null;
+    }
+    return PolarSensorSetting(<PolarSettingType, int>{
+      PolarSettingType.sampleRate: rate,
+      PolarSettingType.resolution: 16,
+      PolarSettingType.range: _accRangeG,
+    });
   }
 
   // -------------------------------------------------- rest heartbeat / wake
@@ -659,6 +755,17 @@ class PpgController extends ChangeNotifier {
     _signal.clear();
     _notify();
 
+    // Start ACC first, then PPG, matching the PC tool. A failing ACC stream
+    // never aborts the PPG recording.
+    await _startAcc(
+      id: id,
+      deviceName: _device?.name ?? id,
+      sessionId: sessionId,
+      segment: segment,
+      mode: mode,
+      ppgFile: recorder.file,
+    );
+
     try {
       _ppgSub = polar
           .startPpgStreaming(id, settings: _buildSensorSetting(rate))
@@ -686,6 +793,101 @@ class PpgController extends ChangeNotifier {
 
     _log('開始錄製 $rate Hz（檔案 ${recorder.fileName}）');
     return true;
+  }
+
+  Future<void> _startAcc({
+    required String id,
+    required String deviceName,
+    required String? sessionId,
+    required int? segment,
+    required String? mode,
+    required File ppgFile,
+  }) async {
+    _accSub = null;
+    _accRecorder = null;
+    _accRows = 0;
+    _accFirstSampleTime = null;
+    _accLastSampleTime = null;
+    if (!_recordAcc) {
+      return;
+    }
+    final setting = _buildAccSetting();
+    if (setting == null) {
+      _log('此裝置沒有 ACC 設定，僅錄 PPG');
+      return;
+    }
+    AccRecorder? accRecorder;
+    try {
+      accRecorder = await AccRecorder.create(
+        ppgFile: ppgFile,
+        deviceId: id,
+        deviceName: deviceName,
+        sampleRate: _accRate!,
+        rangeG: _accRangeG,
+        firmware: _firmware,
+        sessionId: sessionId,
+        segment: segment,
+        mode: mode,
+      );
+    } on Object catch (error) {
+      _log('無法建立 ACC 錄製檔（僅錄 PPG）：${describeError(error)}');
+      return;
+    }
+    try {
+      final recorder = accRecorder;
+      _accRecorder = accRecorder;
+      _accSub = polar.startAccStreaming(id, settings: setting).listen(
+            _handleAccData,
+            onError: (Object error, StackTrace stackTrace) {
+              _log('ACC 串流中斷（PPG 不受影響）：${describeError(error)}');
+              unawaited(_stopAcc());
+            },
+            cancelOnError: true,
+          );
+      _log('ACC 串流開始：$_accRate Hz（檔案 ${recorder.fileName}）');
+    } on Object catch (error) {
+      _log('無法開始 ACC 串流（僅錄 PPG）：${describeError(error)}');
+      await _stopAcc();
+    }
+  }
+
+  void _handleAccData(PolarAccData data) {
+    final recorder = _accRecorder;
+    if (recorder == null || data.samples.isEmpty) {
+      return;
+    }
+    recorder.addSamples(data.samples);
+    _accRows += data.samples.length;
+    _accFirstSampleTime ??= data.samples.first.timeStamp;
+    _accLastSampleTime = data.samples.last.timeStamp;
+  }
+
+  /// Cancels the ACC subscription and closes the ACC file. Returns the ACC
+  /// summary plus the meta block for the PPG sidecar, or null when ACC was not
+  /// running.
+  Future<({RecordingSummary summary, Map<String, dynamic> meta})?>
+      _stopAcc() async {
+    final subscription = _accSub;
+    _accSub = null;
+    if (subscription != null) {
+      try {
+        await subscription.cancel();
+      } on Object {
+        // Ignore: the stream may already be gone.
+      }
+    }
+    final recorder = _accRecorder;
+    _accRecorder = null;
+    if (recorder == null) {
+      return null;
+    }
+    try {
+      final summary = await recorder.close();
+      return (summary: summary, meta: recorder.metaInfo(summary));
+    } on Object catch (error) {
+      _log('關閉 ACC 檔案失敗：${describeError(error)}');
+      return null;
+    }
   }
 
   void _handlePpgData(PolarPpgData data) {
@@ -728,14 +930,26 @@ class PpgController extends ChangeNotifier {
       }
     }
 
+    final acc = await _stopAcc();
+
     final recorder = _recorder;
     _recorder = null;
 
     RecordingSummary? result;
     if (recorder != null) {
-      final summary = await recorder.close();
+      var summary = await recorder.close(accMeta: acc?.meta);
+      if (acc != null) {
+        summary = summary.copyWith(
+          accRows: acc.summary.rows,
+          accRateHz: acc.summary.effectiveRateHz,
+          accFileName: acc.summary.name,
+        );
+      }
       if (hadError && summary.rows == 0) {
         await _deleteRecording(summary.file);
+        if (acc != null) {
+          await _deleteRecording(acc.summary.file);
+        }
       } else {
         result = summary;
         _lastSummary = summary;
@@ -862,6 +1076,7 @@ class PpgController extends ChangeNotifier {
     unawaited(_scanSub?.cancel() ?? Future<void>.value());
     unawaited(_ppgSub?.cancel() ?? Future<void>.value());
     unawaited(_keepAliveSub?.cancel() ?? Future<void>.value());
+    unawaited(_accSub?.cancel() ?? Future<void>.value());
     final recorder = _recorder;
     _recorder = null;
     if (recorder != null) {

@@ -175,6 +175,10 @@ class _DeviceCard extends StatelessWidget {
             '${controller.channels} 通道'
                 '${controller.ppgType == null ? '' : ' · ${controller.ppgType}'}',
           ),
+          InfoRow(
+            'ACC',
+            controller.accInfo ?? '未提供（僅錄 PPG）',
+          ),
           if (controller.firmwareWarning != null) ...[
             const SizedBox(height: 8),
             HintBox(
@@ -258,6 +262,20 @@ class _SettingsCard extends StatelessWidget {
                 : '${controller.selectedRate} Hz'
                       '${controller.selectedRate == PpgController.preferredRate ? '（176 Hz）' : ''}',
           ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('同時錄製 ACC'),
+            subtitle: Text(
+              controller.accInfo == null
+                  ? '此裝置未回報 ACC 設定，將只錄 PPG'
+                  : '${controller.accInfo} · 三軸 mG，另存 ACC_*.csv',
+            ),
+            value: controller.recordAcc && controller.accRateHz != null,
+            onChanged: controller.recording || controller.accRateHz == null
+                ? null
+                : (value) => controller.recordAcc = value,
+          ),
           if (hint != null) ...[
             const SizedBox(height: 8),
             HintBox(
@@ -301,6 +319,12 @@ class _RecordCard extends StatelessWidget {
                       ? '—'
                       : '${measured.toStringAsFixed(1)} Hz',
                   highlight: true,
+                ),
+                _Stat(
+                  label: 'ACC 樣本',
+                  value: controller.accSampleCount == 0
+                      ? '—'
+                      : '${controller.accSampleCount}',
                 ),
               ],
             ),
