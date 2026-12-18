@@ -47,6 +47,7 @@ try:  # `python pc/monitor.py` and `python -m pc.monitor` both work.
         AccSink,
         CsvSink,
         is_polar,
+        iso_utc,
         make_client,
         pick_acc_settings,
         stop_quietly,
@@ -60,6 +61,7 @@ except ImportError:  # pragma: no cover
         AccSink,
         CsvSink,
         is_polar,
+        iso_utc,
         make_client,
         pick_acc_settings,
         stop_quietly,
@@ -95,6 +97,20 @@ ACC_COLORS = ("#ff7f0e", "#9467bd", "#8c564b")
 
 
 # --------------------------------------------------------------------------- engine
+
+
+def last_stamp_text(ns: int | None) -> str:
+    """The CSV's exact `device_time_utc` value plus the local time beside it.
+
+    Showing the byte-identical ISO string lets the user match the last row
+    against the CSV in Excel; the local time (UTC+8 here) is for the clock on
+    the wall.
+    """
+    if ns is None:
+        return ""
+    utc = iso_utc(int(ns))
+    local = datetime.fromtimestamp(int(ns) / 1e9).strftime("%H:%M:%S.%f")[:-3]
+    return f"{utc}（本地 {local}）"
 
 
 class Engine(QObject):
@@ -402,12 +418,18 @@ class Engine(QObject):
         sink, self.sink = self.sink, None
         if sink is not None:
             sink.close()
-            self.stage.emit(f"已存檔 {sink.path.name}（{sink.rows:,} rows）")
+            stamp = f"，最後一筆 {last_stamp_text(sink.last_ns)}" if sink.rows else ""
+            self.stage.emit(f"已存檔 {sink.path.name}（{sink.rows:,} rows{stamp}）")
         acc_sink, self.acc_sink = self.acc_sink, None
         if acc_sink is not None:
             acc_sink.close()
+            stamp = (
+                f"，最後一筆 {last_stamp_text(acc_sink.last_ns)}"
+                if acc_sink.rows
+                else ""
+            )
             self.stage.emit(
-                f"已存檔 {acc_sink.path.name}（{acc_sink.rows:,} rows ACC）"
+                f"已存檔 {acc_sink.path.name}（{acc_sink.rows:,} rows ACC{stamp}）"
             )
 
     def _start_sink(self) -> None:
@@ -808,10 +830,22 @@ class MonitorWindow(QMainWindow):
         self.pair_button.setEnabled(True)
         self._on_device_changed()
         if self.engine.link_lost:
-            self.banner.setText(
+            lines = [
                 "⚠️ 與感測器失去連線（超出收訊範圍？）— 上一階段已結束，"
-                "檔案已存檔。\n請重新掃描、配對後，再按「開始」。"
-            )
+                "檔案已存檔。",
+                "請重新掃描、配對後，再按「開始」。",
+            ]
+            # The exact device_time_utc of the last written row, so the user
+            # can match it against the CSV in Excel.
+            for label, ns in (
+                ("PPG", self.engine.last_ns),
+                ("ACC", self.engine.acc_last_ns),
+            ):
+                if ns is not None:
+                    lines.append(
+                        f"{label} 最後一筆 device_time_utc：{last_stamp_text(ns)}"
+                    )
+            self.banner.setText("\n".join(lines))
             self.banner.setVisible(True)
         start, stop = self.engine.battery_start, self.engine.battery_stop
         if start is not None and stop is not None:
