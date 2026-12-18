@@ -215,6 +215,7 @@ pc\data\
   PPG_20261210_120000_Polar_Verity_Sense_176Hz.csv
   PPG_20261210_120000_Polar_Verity_Sense_176Hz.meta.json
   ACC_20261210_120000_Polar_Verity_Sense_52Hz.csv
+  ACC_20261210_120000_Polar_Verity_Sense_52Hz.meta.json
 ```
 
 PPG CSV 欄位與手機版一致：

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import math
 import sys
 import threading
@@ -48,9 +49,12 @@ try:  # `python pc/monitor.py` and `python -m pc.monitor` both work.
         CsvSink,
         is_polar,
         iso_utc,
+        local_iso,
         make_client,
         pick_acc_settings,
         stop_quietly,
+        utc_iso,
+        write_meta,
     )
     from .pmd import PmdClient
     from .signal_quality import estimate_heart_rate
@@ -62,9 +66,12 @@ except ImportError:  # pragma: no cover
         CsvSink,
         is_polar,
         iso_utc,
+        local_iso,
         make_client,
         pick_acc_settings,
         stop_quietly,
+        utc_iso,
+        write_meta,
     )
     from pmd import PmdClient
     from signal_quality import estimate_heart_rate
@@ -156,6 +163,13 @@ class Engine(QObject):
         self.devices: list[dict] | None = None
         self.battery_start: int | None = None
         self.battery_stop: int | None = None
+        # Session bookkeeping for the meta.json sidecars (same schema as the
+        # CLI and the phone app).
+        self.session_started_at: str | None = None
+        self.session_started_utc: str | None = None
+        self.session_id: str | None = None
+        self.firmware: str | None = None
+        self.acc_settings_used: dict[str, int] | None = None
         # Watchdog state for "user walked out of radio range".
         self._last_data_mono = 0.0
         self.link_lost = False
@@ -297,6 +311,17 @@ class Engine(QObject):
             await client.connect()
             self._client = client
             self.battery_start = await self._battery(client)
+            self.acc_settings_used = None
+            try:
+                raw = await asyncio.wait_for(
+                    client.read_gatt_char("00002a26-0000-1000-8000-00805f9b34fb"),
+                    timeout=5,
+                )
+                self.firmware = (
+                    bytes(raw).decode("utf-8", errors="replace").strip("\x00 ")
+                )
+            except Exception:  # noqa: BLE001 - firmware is optional
+                self.firmware = None
             self._pmd = PmdClient(
                 client, ppg_callback=self._on_ppg, acc_callback=self._on_acc
             )
@@ -329,6 +354,7 @@ class Engine(QObject):
                         acc_settings = pick_acc_settings(acc_available, self.acc_rate)
                         self.acc_rate = acc_settings["SAMPLE_RATE"]
                         self.acc_state = "on"
+                        self.acc_settings_used = acc_settings
 
             if record:
                 self._start_sink()
@@ -341,6 +367,7 @@ class Engine(QObject):
                     await self._pmd.start_streaming("ACC", **acc_settings)
                 except Exception as exc:  # noqa: BLE001
                     self.acc_state = "unsupported"
+                    self.acc_settings_used = None
                     self.stage.emit(f"ACC 啟動失敗，只錄 PPG：{exc}")
                     acc_sink, self.acc_sink = self.acc_sink, None
                     if acc_sink is not None:
@@ -360,6 +387,8 @@ class Engine(QObject):
                 CHANNELS=4,
             )
             self.stage.emit(stage_text)
+            if record and self.sink is not None:
+                self._write_session_meta(finished=False)
 
             self._stop = asyncio.Event()
             self._last_data_mono = time.monotonic()
@@ -431,6 +460,8 @@ class Engine(QObject):
             self.stage.emit(
                 f"已存檔 {acc_sink.path.name}（{acc_sink.rows:,} rows ACC{stamp}）"
             )
+        if sink is not None and self.session_id is not None:
+            self._write_session_meta(finished=True, ppg_sink=sink, acc_sink=acc_sink)
 
     def _start_sink(self) -> None:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -438,6 +469,9 @@ class Engine(QObject):
         path = DEFAULT_OUT / f"PPG_{stamp}_PolarSense_{self._rate}Hz.csv"
         device = SimpleNamespace(name="Polar Sense", address=self._address)
         self.sink = CsvSink(path, self._rate, device)
+        self.session_started_at = local_iso()
+        self.session_started_utc = utc_iso()
+        self.session_id = f"pc_{stamp}"
         self.stage.emit(f"寫檔：{path.name}")
 
     def _start_acc_sink(self) -> None:
@@ -447,6 +481,84 @@ class Engine(QObject):
         device = SimpleNamespace(name="Polar Sense", address=self._address)
         self.acc_sink = AccSink(path, self.acc_rate, device)
         self.stage.emit(f"寫檔：{path.name}")
+
+    def _write_session_meta(
+        self,
+        finished: bool,
+        ppg_sink: CsvSink | None = None,
+        acc_sink: AccSink | None = None,
+    ) -> None:
+        """Write the PPG meta.json (+ ACC sidecar) like the CLI and phone app."""
+        sink = ppg_sink if ppg_sink is not None else self.sink
+        acc = acc_sink if acc_sink is not None else self.acc_sink
+        if sink is None:
+            return
+        try:
+            write_meta(
+                sink.path.with_suffix(".meta.json"),
+                sink,
+                sink.rate,
+                sink.device,
+                self.firmware,
+                self.session_id or "",
+                self.session_started_at or "",
+                self.session_started_utc or "",
+                finished,
+                acc_sink=acc,
+                acc_settings=self.acc_settings_used,
+            )
+            if acc is not None:
+                self._write_acc_meta(acc, finished)
+        except Exception:  # noqa: BLE001 - a meta failure must not stop anything
+            pass
+
+    def _write_acc_meta(self, acc: AccSink, finished: bool) -> None:
+        """ACC sidecar meta, mirroring the phone recorder's ACC fields."""
+        try:
+            settings = self.acc_settings_used or {}
+            meta: dict[str, object] = {
+                "app": "polar_ppg_recorder",
+                "platform": "windows_pc",
+                "device_id": acc.device.address,
+                "device_name": acc.device.name or "Polar",
+                "firmware": self.firmware,
+                "session_id": self.session_id or "",
+                "file": acc.path.name,
+                "requested_sample_rate_hz": acc.rate,
+                "range_g": settings.get("RANGE", 8),
+                "resolution_bit": settings.get("RESOLUTION", 16),
+                "channels": settings.get("CHANNELS", 3),
+                "unit": "mG",
+                "csv_columns": [
+                    "seq",
+                    "device_time_utc",
+                    "phone_time_utc",
+                    "acc_x",
+                    "acc_y",
+                    "acc_z",
+                ],
+                "notes": (
+                    "Raw accelerometer samples in milli-G. device_time_utc "
+                    "uses the same sensor clock as the PPG CSV, so both files "
+                    "can be aligned directly."
+                ),
+            }
+            if finished:
+                meta.update(
+                    rows=acc.rows,
+                    bytes=acc.bytes,
+                    duration_s=(
+                        (acc.last_ns - acc.first_ns) / 1e9
+                        if acc.first_ns is not None and acc.last_ns is not None
+                        else 0.0
+                    ),
+                    effective_rate_hz=round(acc.measured_rate, 3),
+                )
+            acc.path.with_suffix(".meta.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except Exception:  # noqa: BLE001
+            pass
 
     # -- data path -----------------------------------------------------------
 
