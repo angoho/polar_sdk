@@ -80,11 +80,14 @@ else:  # macOS / Linux need no Windows bond
         return True, "不需要配對"
 
 SCAN_SECONDS = 10.0
-# Streaming is considered dead when no PPG/ACC frame arrives for this long
-# (or the BLE client reports it is disconnected): the user has left the
-# sensor's radio range. PPG alone arrives ~3.6 packets/s, so 4 s of silence
-# is far beyond any normal BLE hiccup.
-LINK_LOSS_SECONDS = 4.0
+# Streaming is considered dead only after double confirmation, so Windows
+# radio hiccups cannot end the stage by mistake:
+#   * BLE link reported gone AND no frame for LINK_DROP_SECONDS: a real drop
+#     (walk away) is caught in 2-3 s, a transient Disconnected flicker is not.
+#   * No frame at all for LINK_LOSS_SECONDS: Windows can stall notify delivery
+#     for several seconds, so a shorter stall must not trigger it.
+LINK_DROP_SECONDS = 2.0
+LINK_LOSS_SECONDS = 8.0
 RATES = (176, 135, 55, 44, 28)
 CHANNEL_COLORS = ("#d62728", "#2ca02c", "#1f77b4", "#7f7f7f")
 ACC_COLORS = ("#ff7f0e", "#9467bd", "#8c564b")
@@ -346,17 +349,21 @@ class Engine(QObject):
             self._last_data_mono = time.monotonic()
             while not self._stop.is_set():
                 await asyncio.sleep(0.5)
-                # Out-of-range handling: bleak reports the dropped link, or no
-                # frame at all arrives within the watchdog window. Either way
-                # end the stage here - the sink keeps whatever it already has
-                # and is closed in _teardown below.
-                if self._client is not None and not getattr(
+                # Out-of-range handling with double confirmation (see the
+                # constants above): the sink keeps whatever it already has and
+                # is closed in _teardown below.
+                idle = time.monotonic() - self._last_data_mono
+                connected = self._client is None or getattr(
                     self._client, "is_connected", True
-                ):
+                )
+                if not connected and idle > LINK_DROP_SECONDS:
                     self.link_lost = True
-                    self.stage.emit("偵測到與感測器的連線中斷（超出收訊範圍？）")
+                    self.stage.emit(
+                        f"連線中斷且 {LINK_DROP_SECONDS:.0f} 秒無資料，"
+                        "判定已超出收訊範圍"
+                    )
                     break
-                if time.monotonic() - self._last_data_mono > LINK_LOSS_SECONDS:
+                if idle > LINK_LOSS_SECONDS:
                     self.link_lost = True
                     self.stage.emit(
                         f"超過 {LINK_LOSS_SECONDS:.0f} 秒收不到任何資料，"
