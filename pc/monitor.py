@@ -509,8 +509,8 @@ class Engine(QObject):
             )
             if acc is not None:
                 self._write_acc_meta(acc, finished)
-        except Exception:  # noqa: BLE001 - a meta failure must not stop anything
-            pass
+        except Exception as exc:  # noqa: BLE001 - never stop the recording...
+            print(f"session meta write failed: {exc!r}", file=sys.stderr, flush=True)
 
     def _write_acc_meta(self, acc: AccSink, finished: bool) -> None:
         """ACC sidecar meta, mirroring the phone recorder's ACC fields."""
@@ -557,8 +557,8 @@ class Engine(QObject):
             acc.path.with_suffix(".meta.json").write_text(
                 json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            print(f"ACC meta write failed: {exc!r}", file=sys.stderr, flush=True)
 
     # -- data path -----------------------------------------------------------
 
